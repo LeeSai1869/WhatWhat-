@@ -128,3 +128,18 @@ strategy alternates on either side of the best nonce probe, skipping any
 previously checked values. Both use the same synthetic difficulty. The
 throughput figures include each strategy's share of the preparation time
 (the full common setup time is charged to each).
+
+## Native multi-core benchmark
+
+```sh
+python3 native_bench.py --attempts 1000000 --workers 4
+```
+
+The benchmark builds its C worker in a temporary directory. It uses Apple's
+CommonCrypto on macOS (requires Xcode Command Line Tools) and OpenSSL on
+Linux (requires a C compiler and OpenSSL development headers). It compares
+every digest against Python and times the same selected batches with Python,
+one native worker, and multiple native workers. All three produce the
+complete digests. The selector deliberately receives overlapping ranges and
+skips the duplicate work only when the full 76-byte header prefixes match.
+This benchmark uses historical headers and does not submit blocks.
