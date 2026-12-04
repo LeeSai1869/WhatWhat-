@@ -143,3 +143,36 @@ one native worker, and multiple native workers. All three produce the
 complete digests. The selector deliberately receives overlapping ranges and
 skips the duplicate work only when the full 76-byte header prefixes match.
 This benchmark uses historical headers and does not submit blocks.
+
+## Probe-ranked batches and exclusion scopes
+
+```sh
+python3 batch_bench.py --jobs 100 --attempts 100000
+```
+
+Range order and probe-ranked order share the finalized header, the same probe
+from every eligible range, and the same total hash budget, including probes.
+The best probe moves its batch to the front in the ranked run. A weak probe
+does not permanently exclude its batch. Overlapping batch requests and already
+hashed probe nonces are skipped within each run.
+
+Use `--batch-dir` to load separate JSON files with half-open ranges, for example
+`{"start": 0, "stop": 4096}`. Each file describes a range of nonce counters.
+Without a directory the benchmark uses 32 built-in ranges.
+
+Core memory loads the existing `--exclude-file` for deliberate persistent
+transaction exclusions. Fixed memory comes from the current job, including its
+single required nBits, allowed versions, and timestamp bounds. For synthetic
+jobs, `--parent-exclusions` also accepts a JSON list of
+`{"parent": "64-hex parent hash", "txid": "64-hex transaction ID"}` tags. Those
+tags apply only when the job matches the parent, before the Merkle stitcher
+runs. Transaction and parent IDs use Bitcoin display order. Bitcoin Core
+remains the source of chain eligibility for live templates. This benchmark
+keeps work tracking in memory for each comparison.
+
+Optionally supply `--completed-ranges` with a JSON list of
+`{"prefix": "76-byte serialized header prefix in hex", "start": 1, "stop": 4096}`
+records. The planner skips these ranges only for an exact prefix match.
+Nonce zero is reserved for the layered analyzer. Supply enough remaining
+candidates for the chosen budget. The benchmark does not write a durable
+checkpoint or coordinate workers across machines.

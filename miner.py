@@ -120,10 +120,13 @@ def demo_coinbase_id(seed, extra_nonce):
     return double_sha(b"demo coinbase" + pack("<II", seed, extra_nonce))
 
 
-def prepare_job(seed, permanent):
+def prepare_job(seed, permanent, parent_exclusions=None):
     parent = double_sha(b"demo parent" + pack("<I", seed))
     candidates = tuple(double_sha(b"demo transaction" + parent + bytes([i])) for i in range(6))
-    selected = select_transactions(candidates, {candidates[0]}, permanent)
+    excluded = {candidates[0]}
+    if parent_exclusions is not None:
+        excluded.update(parent_exclusions.get(parent, ()))
+    selected = select_transactions(candidates, excluded, permanent)
     path = coinbase_merkle_path(selected)
     root = stitch_merkle_root(demo_coinbase_id(seed, 0), path)
     header = Header(0x20000000, parent, root, 1_700_000_000, DEMO_BITS)
