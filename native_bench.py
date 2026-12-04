@@ -50,6 +50,8 @@ def build_native(directory, function="hash_range"):
                            ctypes.c_char_p, ctypes.c_void_p)
         worker.restype = ctypes.c_uint64
         return worker
+    elif function == "header_midstate":
+        worker.argtypes = (ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32))
     else:
         worker.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32,
                            ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p)

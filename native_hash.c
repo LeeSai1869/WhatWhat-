@@ -120,26 +120,32 @@ static void compress(uint32_t state[8], const uint32_t words[64])
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
 
-/* Four distinct 64-byte prefixes share one 12-byte tail and the nonce bytes.
- * Output order is nonce, then prefix. Both modes run the same compression code. */
-void hash_suffix_group(const uint8_t *prefixes, const uint8_t *tail,
-                       uint32_t start, uint32_t count, int reuse, uint8_t *output)
+/* Export the state after exactly one SHA-256 block for GPU jobs. */
+void header_midstate(const uint8_t *prefix, uint32_t *state)
 {
     const uint32_t initial[8] = {
         0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
         0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
     };
+    uint32_t words[64];
+    memcpy(state, initial, sizeof(initial));
+    schedule(prefix, words);
+    compress(state, words);
+}
+
+/* Four distinct 64-byte prefixes share one 12-byte tail and the nonce bytes.
+ * Output order is nonce, then prefix. Both modes run the same compression code. */
+void hash_suffix_group(const uint8_t *prefixes, const uint8_t *tail,
+                       uint32_t start, uint32_t count, int reuse, uint8_t *output)
+{
     uint32_t states[4][8], words[64];
     uint8_t block[64] = {0};
     memcpy(block, tail, 12);
     block[16] = 0x80;
     block[62] = 2;
     block[63] = 128; /* 80 bytes * 8 = 640 bits. */
-    for (unsigned job = 0; job < 4; ++job) {
-        memcpy(states[job], initial, sizeof(initial));
-        schedule(prefixes + job * 64, words);
-        compress(states[job], words);
-    }
+    for (unsigned job = 0; job < 4; ++job)
+        header_midstate(prefixes + job * 64, states[job]);
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t nonce = start + i;
         for (unsigned byte = 0; byte < 4; ++byte)

@@ -473,3 +473,17 @@ python3 mining_odds.py --archive /path/to/btc.archive.bin --hash-rate 47690470
 
 An archive supplies a historical target. The estimate assumes a constant
 target and rate and does not require a node or submit blocks.
+
+## Compare CPU and Metal GPU throughput on a Mac
+
+```sh
+python3 gpu_bench.py --attempts 1000000 --workers 4 --batch-size 32768
+```
+
+This requires macOS, a Metal GPU, and Apple's Command Line Tools with Swift.
+Both engines receive the same two historical header prefixes and the same
+nonce ranges. The benchmark checks every digest for equality before printing
+rates. GPU timing includes command dispatch and completion, while compilation
+and the final file comparison are outside the timer. It measures local work
+without a node or pool connection. For a portable arithmetic check on a host
+with a C++ compiler, run `python3 gpu_bench.py --verify-kernel`.
