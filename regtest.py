@@ -12,7 +12,7 @@ from pathlib import Path
 from struct import pack
 from tempfile import TemporaryDirectory
 from threading import Event
-from time import perf_counter
+from time import perf_counter, sleep
 
 from merkle_cache import MerklePathCache
 from miner import (
@@ -20,6 +20,7 @@ from miner import (
     stitch_merkle_root, target_from_bits,
 )
 from native_bench import build_native
+from nonce_ledger import NonceLedger
 
 
 def compact_size(value):
@@ -184,6 +185,56 @@ def mine_native(prepared, budget, batch_size, first_nonce, check, scan, pool, wo
     raise NoQualifyingNonce(f"No qualifying nonce in {budget:,} attempts")
 
 
+def mine_checkpointed(prepared, budget, batch_size, check, scan, pool, workers, ledger):
+    header, body, target = prepared
+    prefix = header.prefix()
+    stitcher = HeaderStitcher(header)
+    target_bytes = target.to_bytes(32, "little")
+    start = perf_counter()
+    attempts = 0
+    prior = ledger.completed(prefix, budget)
+    if prior:
+        print(f"Nonce ledger: skipping {prior:,} completed attempts for this header", flush=True)
+
+    def scan_lease(lease):
+        size = lease.stop - lease.start
+        if scan is not None:
+            digest = ctypes.create_string_buffer(32)
+            offset = scan(prefix, lease.start, size, target_bytes, digest)
+            if offset:
+                nonce = lease.start + offset - 1
+                if (stitcher.hash(nonce) != digest.raw
+                        or int.from_bytes(digest.raw, "little") > target):
+                    raise RuntimeError("Native worker returned an invalid proof of work")
+                return lease, offset, nonce
+        else:
+            for nonce in range(lease.start, lease.stop):
+                if int.from_bytes(stitcher.hash(nonce), "little") <= target:
+                    return lease, nonce - lease.start + 1, nonce
+        return lease, size, None
+
+    while True:
+        check(attempts)
+        nonce = ledger.winner(prefix, budget)
+        if nonce is not None:
+            digest = stitcher.hash(nonce)
+            if int.from_bytes(digest, "little") > target:
+                raise ValueError("Saved nonce does not satisfy the current target")
+            return prefix + pack("<I", nonce) + body, digest[::-1].hex(), attempts, perf_counter() - start
+        # Bound the time represented by one lease even with a large CLI batch.
+        leases, busy = ledger.claim(prefix, budget, min(batch_size, 32_768), workers)
+        if leases:
+            results = list(pool.map(scan_lease, leases)) if pool else list(map(scan_lease, leases))
+            attempts += sum(result[1] for result in results)
+            ledger.finish(prefix, results)
+        elif busy:
+            sleep(0.2)
+        else:
+            check(attempts, force=True)
+            if ledger.winner(prefix, budget) is None:
+                raise NoQualifyingNonce(f"No qualifying nonce in {budget:,} completed attempts")
+
+
 def bitcoin_cli(executable, datadir, rpc_port=None):
     command = [executable, "-regtest"]
     if datadir is not None:
@@ -203,7 +254,7 @@ def bitcoin_cli(executable, datadir, rpc_port=None):
     return call
 
 
-def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None):
+def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None, ledger=None):
     wins = {"Zero": 0, "Previous": 0, "Tie": 0, "Neither": 0}
     hash_pair = lru_cache(maxsize=16_384)(double_sha)
     accepted = 0
@@ -224,6 +275,9 @@ def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None):
             def check_search(attempts, *, force=False):
                 check(completed + attempts, force=force)
 
+            if ledger is not None:
+                return mine_checkpointed(prepared, args.attempts, args.batch_size, check_search,
+                                         scan, pool, workers if scan is not None else 1, ledger)
             if scan is None:
                 return mine_prepared(prepared, args.attempts, args.batch_size, first_nonce, check_search)
             return mine_native(prepared, args.attempts, args.batch_size, first_nonce,
@@ -407,6 +461,7 @@ def main():
                         help="during measurement, generate a regtest block at this interval in seconds")
     parser.add_argument("--payout-address", help="Bitcoin Core regtest address for block rewards")
     parser.add_argument("--merkle-cache", type=Path, help="local SQLite file for reusable Merkle paths")
+    parser.add_argument("--work-log", type=Path, help="local SQLite file for completed nonce ranges")
     parser.add_argument("--compare-starts", action="store_true",
                         help="compare zero with the previous block's nonce on each regtest template")
     args = parser.parse_args()
@@ -419,6 +474,8 @@ def main():
         parser.error("the forced tip interval must be shorter than the sustained benchmark")
     if args.benchmark_only and not args.benchmark_seconds:
         parser.error("--benchmark-only requires --benchmark-seconds")
+    if args.work_log is not None and (args.compare_starts or args.benchmark_only):
+        parser.error("--work-log applies only to ordinary block searches")
 
     call = bitcoin_cli(args.bitcoin_cli, args.datadir)
     try:
@@ -434,9 +491,13 @@ def main():
         workers = 1 if args.compare_starts else args.workers
         with ExitStack() as stack:
             path_cache = None
+            ledger = None
             if args.merkle_cache is not None:
                 connection = stack.enter_context(closing(sqlite3.connect(args.merkle_cache)))
                 path_cache = MerklePathCache(connection)
+            if args.work_log is not None:
+                connection = stack.enter_context(closing(sqlite3.connect(args.work_log)))
+                ledger = NonceLedger(connection)
             scan = None
             pool = None
             if args.engine != "python":
@@ -457,7 +518,7 @@ def main():
             if args.benchmark_seconds:
                 sustained_load(call, args, payout_script, scan, pool, workers, path_cache)
             if not args.benchmark_only:
-                run_miner(call, args, payout_script, scan, pool, workers, path_cache)
+                run_miner(call, args, payout_script, scan, pool, workers, path_cache, ledger)
     except FileNotFoundError:
         parser.exit(1, "Bitcoin Core bitcoin-cli not found. Install it or pass --bitcoin-cli PATH.\n")
     except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError, subprocess.TimeoutExpired) as error:

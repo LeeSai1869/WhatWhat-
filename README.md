@@ -403,3 +403,18 @@ checks the fixed header fields and transaction identifiers before looking up
 or building Merkle paths. The finished header prefix is shared by workers;
 nonce ranges stream in bounded batches so queued work can be dropped when
 the tip changes.
+
+## Resume nonce searches with a local work log
+
+```sh
+python3 regtest.py --work-log "$HOME/btc-miner-work.sqlite3" --blocks 3
+```
+
+The optional log leases disjoint nonce ranges per exact 76-byte header prefix.
+Workers record only the portion they actually searched. Completed ranges are
+merged when they touch, and a winning nonce is saved with its completion so
+the miner can recover it before submission. Interrupted leases can be
+reassigned after 60 seconds. The log is intended for local SQLite storage.
+A refreshed template whose parent, timestamp, or other header bytes differ
+gets a separate range history. Benchmarks keep their search work out of the
+log.
