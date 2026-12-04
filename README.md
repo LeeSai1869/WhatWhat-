@@ -114,3 +114,17 @@ needed. The script reads Bitcoin Core's template, builds a coinbase-only
 block, hashes nonce batches until it finds a valid candidate, submits it,
 and confirms the accepted block hash at the expected height. It requires
 the node to report `regtest` before submitting any blocks.
+
+## Test nonce search order
+
+```sh
+python3 miner.py --nonce-order --jobs 100 --attempts 100000
+```
+
+Both strategies share the same layered header selection and ten evenly spaced
+nonce probes on that selected header. Each budget includes those common hashes.
+The sequential strategy starts from the lowest unused nonce. The up/down
+strategy alternates on either side of the best nonce probe, skipping any
+previously checked values. Both use the same synthetic difficulty. The
+throughput figures include each strategy's share of the preparation time
+(the full common setup time is charged to each).

@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
+from itertools import islice
 from pathlib import Path
 from statistics import median
 from struct import pack
@@ -312,19 +313,55 @@ def benchmark_mainnet_batch(attempts, batch_size):
     print(f"Batch throughput ratio: {direct_time / batch_time:.3f}x")
 
 
-def benchmark(start_seed, jobs, budget, permanent):
-    labels = ("Sequential", "Layered")
+def nonce_neighbors(center):
+    for distance in range(1, max(center, UINT32 - 1 - center) + 1):
+        below, above = center - distance, center + distance
+        if below >= 0:
+            yield below
+        if above < UINT32:
+            yield above
+
+
+def compare_nonce_order(job, seed, budget):
+    start = perf_counter()
+    common = TemporaryMemory()
+    header = analyze(job, seed, common)
+    stitcher = HeaderStitcher(header)
+
+    tried = {0}
+    best_probe = (1 << 256, 0)
+    for index in range(1, 11):
+        nonce = index * UINT32 // 11
+        tried.add(nonce)
+        value = common.record(stitcher.hash(nonce), nonce, header, job.target)
+        best_probe = min(best_probe, (value, nonce))
+    setup_seconds = perf_counter() - start
+
+    for order in (range(UINT32), nonce_neighbors(best_probe[1])):
+        scratch = replace(common)
+        start = perf_counter()
+        fresh = (nonce for nonce in order if nonce not in tried)
+        for nonce in islice(fresh, budget - common.attempts):
+            scratch.record(stitcher.hash(nonce), nonce, header, job.target)
+        yield scratch, setup_seconds + (perf_counter() - start)
+
+
+def benchmark(start_seed, jobs, budget, permanent, nonce_order=False):
+    labels = ("Sequential", "Up/down" if nonce_order else "Layered")
     solved = Counter()
     attempts_until_hit_or_cap = Counter()
     wins = Counter()
+    elapsed = Counter()
     print(f"{jobs:,} synthetic jobs | {budget:,} hash attempts per strategy per job")
-    print(f"{'Seed':>10}  {'Sequential':>12}  {'Layered':>12}  First to hit")
+    print(f"{'Seed':>10}  {labels[0]:>12}  {labels[1]:>12}  First to hit")
     for seed in range(start_seed, start_seed + jobs):
         job = prepare_job(seed, permanent)
         first_hits = []
-        for label, layered in zip(labels, (False, True)):
-            result, _ = run(job, seed, budget, layered)
+        results = (compare_nonce_order(job, seed, budget) if nonce_order else
+                   (run(job, seed, budget, layered) for layered in (False, True)))
+        for label, (result, seconds) in zip(labels, results):
             first_hits.append(result.first_hit)
+            elapsed[label] += seconds
             solved[label] += result.first_hit is not None
             attempts_until_hit_or_cap[label] += result.first_hit or budget
         sequential, layered = (hit or budget + 1 for hit in first_hits)
@@ -340,6 +377,8 @@ def benchmark(start_seed, jobs, budget, permanent):
     for label in labels:
         mean = attempts_until_hit_or_cap[label] / jobs
         print(f"{label}: {solved[label]:,}/{jobs:,} jobs hit | {mean:,.1f} mean attempts")
+        if nonce_order:
+            print(f"  {jobs * budget / elapsed[label]:,.0f} completed hashes/s")
     print("Paired results: " + ", ".join(
         f"{label}={wins[label]:,}" for label in (*labels, "Tie", "Neither hit")
     ))
@@ -350,6 +389,8 @@ def main():
     parser.add_argument("--attempts", type=int, default=100_000, help="hash budget per strategy")
     parser.add_argument("--seed", type=int, default=0, help="synthetic job identifier")
     parser.add_argument("--jobs", type=int, help="benchmark this many consecutive synthetic jobs")
+    parser.add_argument("--nonce-order", action="store_true",
+                        help="with --jobs, compare sequential and up/down nonce search after shared probes")
     parser.add_argument("--exclude-file", type=Path, help="persistent local transaction IDs to exclude")
     parser.add_argument("--verify-genesis", action="store_true", help="verify a real Bitcoin header")
     parser.add_argument("--mainnet-batch", action="store_true", help="benchmark nonce batches on historical mainnet headers")
@@ -367,12 +408,14 @@ def main():
         return
     if args.jobs is not None and not 1 <= args.jobs <= UINT32 - args.seed:
         parser.error("jobs must be positive and the last job seed must fit in 32 bits")
+    if args.nonce_order and (args.jobs is None or args.attempts < 20):
+        parser.error("--nonce-order requires --jobs and at least 20 attempts for the shared probes")
     try:
         permanent = PermanentMemory.load(args.exclude_file)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     if args.jobs is not None:
-        benchmark(args.seed, args.jobs, args.attempts, permanent)
+        benchmark(args.seed, args.jobs, args.attempts, permanent, args.nonce_order)
         return
     job = prepare_job(args.seed, permanent)
     print(f"Synthetic job {args.seed} | selected txids {job.selected_count} | filtered {job.filtered_count}")
