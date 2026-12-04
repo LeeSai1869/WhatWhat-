@@ -1,0 +1,86 @@
+"""A persistent macOS Metal worker that returns the first hit in each range."""
+from contextlib import contextmanager
+import json
+from pathlib import Path
+from struct import unpack
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from gpu_bench import job_words
+from miner import HeaderStitcher, UINT32, mainnet_headers
+from native_bench import build_native
+
+ROOT = Path(__file__).resolve().parent
+
+
+class MetalWorker:
+    def __init__(self, process, midstate, batch_size):
+        self.process = process
+        self.midstate = midstate
+        self.batch_size = batch_size
+        self.prefix = None
+        self.words = None
+        self.device = self.read_response()["device"]
+
+    def read_response(self):
+        response = self.process.stdout.readline()
+        if not response:
+            raise RuntimeError("Metal worker stopped before returning a result")
+        return json.loads(response)
+
+    def scan(self, prefix, first_nonce, count, target):
+        if prefix != self.prefix:
+            self.words = job_words(prefix, self.midstate)
+            self.prefix = prefix
+        params = self.words + [first_nonce, count, *unpack("<8I", target)]
+        self.process.stdin.write(json.dumps({"params": params}) + "\n")
+        self.process.stdin.flush()
+        hit = self.read_response()["hit"]
+        if not isinstance(hit, int) or not 0 <= hit <= count:
+            raise RuntimeError("Metal worker returned an invalid hit offset")
+        return hit
+
+    def verify(self):
+        for header, winner, _ in mainnet_headers():
+            stitcher = HeaderStitcher(header)
+            prefix = header.prefix()
+            for start, size, target in (
+                (winner, 1, int.from_bytes(stitcher.hash(winner), "little")),
+                (UINT32 - 16, 32, 1 << 254),
+                (0, 32, 0),
+            ):
+                expected = next((
+                    index + 1 for index in range(size)
+                    if int.from_bytes(stitcher.hash((start + index) % UINT32), "little") <= target
+                ), 0)
+                if self.scan(prefix, start, size, target.to_bytes(32, "little")) != expected:
+                    raise RuntimeError("Metal target scan failed its CPU cross-check")
+
+
+@contextmanager
+def open_metal_worker(batch_size):
+    if sys.platform != "darwin":
+        raise ValueError("The Metal engines require macOS and a Metal-capable GPU")
+    with TemporaryDirectory(prefix="btc-metal-miner-") as name:
+        directory = Path(name)
+        midstate = build_native(directory, "header_midstate")
+        executable = directory / "metal_miner"
+        subprocess.run(["xcrun", "swiftc", "-O", str(ROOT / "metal_miner.swift"),
+                        "-o", str(executable)], check=True)
+        process = subprocess.Popen(
+            [str(executable), str(ROOT / "metal_hash.metal")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            worker = MetalWorker(process, midstate, batch_size)
+            worker.verify()
+            yield worker
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            process.stdout.close()

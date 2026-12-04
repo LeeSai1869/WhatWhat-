@@ -487,3 +487,25 @@ rates. GPU timing includes command dispatch and completion, while compilation
 and the final file comparison are outside the timer. It measures local work
 without a node or pool connection. For a portable arithmetic check on a host
 with a C++ compiler, run `python3 gpu_bench.py --verify-kernel`.
+
+## Metal and hybrid regtest mining
+
+```sh
+python3 regtest.py --engine metal --blocks 3 --report-odds
+python3 regtest.py --engine hybrid --workers 4 --batch-size 32768 --blocks 3 --report-odds
+```
+
+On macOS, Metal uses a persistent GPU process. It checks the target on the
+device and returns only the earliest qualifying offset in each dispatch.
+The CPU rehashes the candidate before submission. Hybrid mode adds CPU workers
+on disjoint nonce ranges within the same wave. Both modes keep the existing
+template and tip checks. GPU work is counted for the entire dispatch because
+all its threads run even when a candidate qualifies.
+
+To compare fresh throughput and switch latency on a disposable regtest node,
+add `--benchmark-seconds 15 --force-tip-every 5 --benchmark-only` to either
+command. It generates fixture blocks to change the tip, then prints fresh
+throughput and switch timing. Remove `--report-odds` for benchmark-only runs.
+`--gpu-batch-size` controls the size of a GPU dispatch, independently of the
+CPU batch size. Compact checkpoints are supported; the multi-process range
+lease mode applies to CPU searches.

@@ -91,6 +91,16 @@ static void digest_nonce(const SHA_THREAD uint job[11], uint nonce, SHA_THREAD u
     compress(digest, words);
 }
 
+static bool meets_target(const SHA_THREAD uint digest[8], const SHA_THREAD uint target[8])
+{
+    for (int i = 7; i >= 0; --i) {
+        uint word = swap_bytes(digest[i]);
+        if (word != target[i])
+            return word < target[i];
+    }
+    return true;
+}
+
 #ifdef __METAL_VERSION__
 kernel void hash_nonces(device uchar *output [[buffer(0)]],
                         constant uint *params [[buffer(1)]],
@@ -105,5 +115,21 @@ kernel void hash_nonces(device uchar *output [[buffer(0)]],
     for (uint word = 0; word < 8; ++word)
         for (uint byte = 0; byte < 4; ++byte)
             output[index * 32 + word * 4 + byte] = uchar(digest[word] >> (24 - byte * 8));
+}
+
+kernel void scan_nonces(device atomic_uint *first_hit [[buffer(0)]],
+                        constant uint *params [[buffer(1)]],
+                        uint index [[thread_position_in_grid]])
+{
+    if (index >= params[12])
+        return;
+    uint job[11], digest[8], target[8];
+    for (uint i = 0; i < 11; ++i)
+        job[i] = params[i];
+    for (uint i = 0; i < 8; ++i)
+        target[i] = params[13 + i];
+    digest_nonce(job, params[11] + index, digest);
+    if (meets_target(digest, target))
+        atomic_fetch_min_explicit(first_hit, index, memory_order_relaxed);
 }
 #endif

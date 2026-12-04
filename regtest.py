@@ -17,6 +17,7 @@ from time import perf_counter, sleep
 
 from compact_checkpoint import CHECKPOINT_WAVES, open_checkpoint
 from merkle_cache import MerklePathCache
+from metal_engine import open_metal_worker
 from miner import (
     Header, HeaderStitcher, UINT32, coinbase_merkle_path, double_sha,
     stitch_merkle_root, target_from_bits,
@@ -160,24 +161,38 @@ def mine_prepared(prepared, budget, batch_size, first_nonce=0, check=None, progr
     raise NoQualifyingNonce(f"No qualifying nonce in {budget:,} attempts")
 
 
-def mine_native(prepared, budget, batch_size, first_nonce, check, scan, pool, workers, progress=None):
+def mine_native(prepared, budget, batch_size, first_nonce, check, scan, pool, workers,
+                progress=None, metal=None):
     header, body, target = prepared
     prefix = header.prefix()
     target_bytes = target.to_bytes(32, "little")
 
-    def scan_batch(offset):
-        count = min(batch_size, budget - offset)
+    def scan_batch(batch):
+        offset, count, on_gpu = batch
+        nonce = (first_nonce + offset) % UINT32
+        if on_gpu:
+            hit = metal.scan(prefix, nonce, count, target_bytes)
+            digest = double_sha(prefix + pack("<I", (nonce + hit - 1) % UINT32)) if hit else None
+            return offset, hit, count, digest
         digest = ctypes.create_string_buffer(32)
-        hit = scan(prefix, (first_nonce + offset) % UINT32, count, target_bytes, digest)
+        hit = scan(prefix, nonce, count, target_bytes, digest)
         return offset, hit, hit or count, digest.raw
 
     start = perf_counter()
     attempts = 0
-    stride = batch_size * workers
+    gpu_size = metal.batch_size if metal is not None else 0
+    stride = batch_size * workers + gpu_size
     for wave in range(0, budget, stride):
         check(attempts)
-        offsets = range(wave, min(wave + stride, budget), batch_size)
-        results = list(pool.map(scan_batch, offsets))
+        end = min(wave + stride, budget)
+        gpu_count = min(gpu_size, end - wave)
+        if gpu_count == end - wave and workers and end - wave > 1:
+            gpu_count = (end - wave) // 2
+        batches = [(wave, gpu_count, True)] if gpu_count else []
+        if workers:
+            batches.extend((offset, min(batch_size, end - offset), False)
+                           for offset in range(wave + gpu_count, end, batch_size))
+        results = list(pool.map(scan_batch, batches))
         attempts += sum(result[2] for result in results)
         if progress is not None and all(not result[1] for result in results):
             progress(attempts)
@@ -242,7 +257,7 @@ def mine_checkpointed(prepared, budget, batch_size, check, scan, pool, workers, 
                 raise NoQualifyingNonce(f"No qualifying nonce in {budget:,} completed attempts")
 
 
-def mine_compact(prepared, budget, batch_size, check, scan, pool, workers, checkpoint):
+def mine_compact(prepared, budget, batch_size, check, scan, pool, workers, checkpoint, metal=None):
     header, body, target = prepared
     prefix = header.prefix()
     start = perf_counter()
@@ -273,11 +288,11 @@ def mine_compact(prepared, budget, batch_size, check, scan, pool, workers, check
             waves = 0
 
     try:
-        if scan is None:
+        if scan is None and metal is None:
             result = mine_prepared(prepared, budget - next_nonce, batch_size, next_nonce, check, progress)
         else:
             result = mine_native(prepared, budget - next_nonce, batch_size, next_nonce,
-                                 check, scan, pool, workers, progress)
+                                 check, scan, pool, workers, progress, metal)
     finally:
         if latest != saved:
             checkpoint.save(prefix, latest)
@@ -306,7 +321,7 @@ def bitcoin_cli(executable, datadir, rpc_port=None):
 
 
 def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None, ledger=None,
-              checkpoint=None):
+              checkpoint=None, metal=None):
     report_odds = getattr(args, "report_odds", False)
     wins = {"Zero": 0, "Previous": 0, "Tie": 0, "Neither": 0}
     hash_pair = lru_cache(maxsize=16_384)(double_sha)
@@ -333,14 +348,14 @@ def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None, l
 
             if checkpoint is not None:
                 return mine_compact(prepared, args.attempts, args.batch_size, check_search,
-                                    scan, pool, workers, checkpoint)
+                                    scan, pool, workers, checkpoint, metal)
             if ledger is not None:
                 return mine_checkpointed(prepared, args.attempts, args.batch_size, check_search,
                                          scan, pool, workers if scan is not None else 1, ledger)
-            if scan is None:
+            if scan is None and metal is None:
                 return mine_prepared(prepared, args.attempts, args.batch_size, first_nonce, check_search)
             return mine_native(prepared, args.attempts, args.batch_size, first_nonce,
-                               check_search, scan, pool, workers)
+                               check_search, scan, pool, workers, metal=metal)
 
         try:
             check(0)
@@ -438,7 +453,7 @@ class BenchmarkFinished(Exception):
 
 
 def sustained_load(call, args, payout_script, scan, pool, workers, path_cache=None, ledger=None,
-                   checkpoint=None):
+                   checkpoint=None, metal=None):
     stop = Event()
     hash_pair = lru_cache(maxsize=16_384)(double_sha)
     forced_blocks = 0
@@ -485,14 +500,15 @@ def sustained_load(call, args, payout_script, scan, pool, workers, path_cache=No
                     prepared = (header, body, 0)
                     if checkpoint is not None:
                         mine_compact(prepared, UINT32, args.batch_size, check, scan, pool,
-                                     workers, checkpoint)
+                                     workers, checkpoint, metal)
                     elif ledger is not None:
                         mine_checkpointed(prepared, UINT32, args.batch_size, check, scan, pool,
                                            workers if scan is not None else 1, ledger)
-                    elif scan is None:
+                    elif scan is None and metal is None:
                         mine_prepared(prepared, UINT32, args.batch_size, check=check)
                     else:
-                        mine_native(prepared, UINT32, args.batch_size, 0, check, scan, pool, workers)
+                        mine_native(prepared, UINT32, args.batch_size, 0, check, scan, pool, workers,
+                                    metal=metal)
                 except BenchmarkFinished:
                     total += verified
                     fresh += verified
@@ -576,7 +592,8 @@ def main():
     parser.add_argument("--blocks", type=int, default=3)
     parser.add_argument("--attempts", type=int, default=10_000, help="maximum hashes per block")
     parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--engine", choices=("auto", "native", "python"), default="auto")
+    parser.add_argument("--engine", choices=("auto", "native", "python", "metal", "hybrid"), default="auto")
+    parser.add_argument("--gpu-batch-size", type=int, default=262_144, help="nonces per Metal dispatch")
     parser.add_argument("--workers", type=int, default=4, help="number of native workers")
     parser.add_argument("--benchmark-seconds", type=float, default=0,
                         help="measure sustained load on live regtest templates before mining")
@@ -623,6 +640,12 @@ def main():
         parser.error("--checkpoint-log applies only to ordinary block searches without --work-log")
     if args.report_odds and (args.benchmark_only or args.compare_starts):
         parser.error("--report-odds applies only to ordinary block searches")
+    uses_metal = args.engine in ("metal", "hybrid")
+    if uses_metal and (
+        not 1 <= args.gpu_batch_size < UINT32
+        or args.work_log is not None or args.compare_work_log or args.compare_starts
+    ):
+        parser.error("Metal uses a positive 32-bit GPU batch and does not support range leases or paired search tests")
 
     call = bitcoin_cli(args.bitcoin_cli, args.datadir)
     try:
@@ -635,7 +658,7 @@ def main():
                 raise ValueError("Bitcoin Core rejected the payout address for regtest")
             payout_script = bytes.fromhex(address["scriptPubKey"])
             print(f"Regtest payout address: {address['address']}", flush=True)
-        workers = 1 if args.compare_starts else args.workers
+        workers = 0 if args.engine == "metal" else (1 if args.compare_starts else args.workers)
         with ExitStack() as stack:
             path_cache = None
             ledger = None
@@ -650,27 +673,31 @@ def main():
                 checkpoint = stack.enter_context(open_checkpoint(args.checkpoint_log))
             scan = None
             pool = None
-            if args.engine != "python":
+            metal = stack.enter_context(open_metal_worker(args.gpu_batch_size)) if uses_metal else None
+            if args.engine not in ("python", "metal"):
                 directory = stack.enter_context(TemporaryDirectory(prefix="btc-regtest-native-"))
                 try:
                     scan = build_native(directory, "scan_range")
                 except (OSError, subprocess.CalledProcessError) as error:
-                    if args.engine == "native":
+                    if args.engine in ("native", "hybrid"):
                         raise ValueError(f"Cannot build native engine: {error}") from error
                     print(f"Native engine unavailable; using Python ({error})")
-            if scan is not None:
-                pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
+            if scan is not None or metal is not None:
+                pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers + int(uses_metal)))
             label = "Python"
             if scan is not None:
                 unit = "worker" if workers == 1 else "workers"
                 label = f"native ({workers} {unit})"
+            if metal is not None:
+                label = f"Metal ({metal.device})" + (f" + {label}" if scan is not None else "")
             print(f"Regtest engine: {label}", flush=True)
             if args.compare_work_log:
                 compare_work_log(call, args, payout_script, scan, pool, workers)
             elif args.benchmark_seconds:
-                sustained_load(call, args, payout_script, scan, pool, workers, path_cache)
+                sustained_load(call, args, payout_script, scan, pool, workers, path_cache, metal=metal)
             if not args.benchmark_only:
-                run_miner(call, args, payout_script, scan, pool, workers, path_cache, ledger, checkpoint)
+                run_miner(call, args, payout_script, scan, pool, workers, path_cache, ledger,
+                          checkpoint, metal)
     except FileNotFoundError:
         parser.exit(1, "Bitcoin Core bitcoin-cli not found. Install it or pass --bitcoin-cli PATH.\n")
     except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError, subprocess.TimeoutExpired) as error:

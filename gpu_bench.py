@@ -32,6 +32,10 @@ extern "C" void host_digest(const uint job[11], uint nonce, uint digest[8])
 {
     digest_nonce(job, nonce, digest);
 }
+extern "C" bool host_meets_target(const uint digest[8], const uint target[8])
+{
+    return meets_target(digest, target);
+}
 ''')
     output = directory / "verify.so"
     link = ["-dynamiclib"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
@@ -41,6 +45,9 @@ extern "C" void host_digest(const uint job[11], uint nonce, uint digest[8])
     words_type = ctypes.c_uint32
     digest_nonce.argtypes = (ctypes.POINTER(words_type), words_type, ctypes.POINTER(words_type))
     digest_nonce.restype = None
+    allowed = library.host_meets_target
+    allowed.argtypes = (ctypes.POINTER(words_type), ctypes.POINTER(words_type))
+    allowed.restype = ctypes.c_bool
     checks = 0
     for header, historical_nonce, expected in fixtures:
         prefix = header.prefix()
@@ -53,8 +60,13 @@ extern "C" void host_digest(const uint job[11], uint nonce, uint digest[8])
                 raise RuntimeError(f"Portable Metal arithmetic disagrees with Python at nonce {nonce}")
             if nonce == historical_nonce and actual[::-1].hex() != expected:
                 raise RuntimeError("Historical block ID mismatch")
+            value = int.from_bytes(actual, "little")
+            for limit in (max(0, value - 1), value, min((1 << 256) - 1, value + 1)):
+                target = (words_type * 8)(*unpack("<8I", limit.to_bytes(32, "little")))
+                if allowed(result, target) != (value <= limit):
+                    raise RuntimeError("Portable Metal target comparison disagrees with Python")
             checks += 1
-    print(f"Verified portable Metal arithmetic against Python on {checks:,} headers")
+    print(f"Verified portable Metal digests and target comparisons against Python on {checks:,} headers")
 
 
 def compare(args, directory, fixtures, midstate):
