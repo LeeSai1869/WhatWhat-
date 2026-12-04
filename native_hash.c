@@ -15,8 +15,8 @@ typedef SHA256_CTX sha_context;
 #define sha_final SHA256_Final
 #endif
 
-/* The caller provides a 76-byte header prefix and count * 32 output bytes. */
-void hash_range(const uint8_t *prefix, uint64_t start, uint64_t count, uint8_t *output)
+static inline void hash_nonces(const uint8_t *prefix, uint64_t start,
+                              const uint8_t *packed, uint64_t count, uint8_t *output)
 {
     sha_context midstate;
     uint8_t tail[16];
@@ -25,9 +25,12 @@ void hash_range(const uint8_t *prefix, uint64_t start, uint64_t count, uint8_t *
     memcpy(tail, prefix + 64, 12);
 
     for (uint64_t index = 0; index < count; ++index) {
-        uint32_t nonce = (uint32_t)(start + index);
-        for (unsigned byte = 0; byte < 4; ++byte) {
-            tail[12 + byte] = (uint8_t)(nonce >> (8 * byte));
+        if (packed != NULL) {
+            memcpy(tail + 12, packed + 4 * index, 4);
+        } else {
+            uint32_t nonce = (uint32_t)(start + index);
+            for (unsigned byte = 0; byte < 4; ++byte)
+                tail[12 + byte] = (uint8_t)(nonce >> (8 * byte));
         }
 
         uint8_t first[32];
@@ -38,6 +41,18 @@ void hash_range(const uint8_t *prefix, uint64_t start, uint64_t count, uint8_t *
         sha_update(&context, first, sizeof(first));
         sha_final(output + 32 * index, &context);
     }
+}
+
+/* The caller provides a 76-byte header prefix and count * 32 output bytes. */
+void hash_range(const uint8_t *prefix, uint64_t start, uint64_t count, uint8_t *output)
+{
+    hash_nonces(prefix, start, NULL, count, output);
+}
+
+/* packed points to count consecutive four-byte little-endian nonces. */
+void hash_packed(const uint8_t *prefix, const uint8_t *packed, uint64_t count, uint8_t *output)
+{
+    hash_nonces(prefix, 0, packed, count, output);
 }
 
 static const uint32_t round_constant[64] = {

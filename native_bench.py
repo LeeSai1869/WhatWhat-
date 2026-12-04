@@ -1,5 +1,6 @@
 """Compare Python and native CPU workers on the same Bitcoin header batches."""
 import argparse
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from itertools import islice
@@ -42,6 +43,8 @@ def build_native(directory, function="hash_range"):
     worker = getattr(library, function)
     if function == "hash_range":
         worker.argtypes = (ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p)
+    elif function == "hash_packed":
+        worker.argtypes = (ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p)
     else:
         worker.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32,
                            ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p)
@@ -49,7 +52,26 @@ def build_native(directory, function="hash_range"):
     return worker
 
 
-def benchmark(native_hash, attempts, batch_size, workers):
+def packed_nonces(attempts, path):
+    values = array("I")
+    if values.itemsize != 4:
+        raise ValueError("Packed nonce buffers require four-byte unsigned integers")
+    if path is not None and path.exists():
+        with path.open("rb") as saved:
+            values.fromfile(saved, attempts)
+            if saved.read(1):
+                raise ValueError("Nonce file has more values than --attempts")
+        return values
+    values.extend(range(attempts))
+    if sys.byteorder == "big":
+        values.byteswap()
+    if path is not None:
+        with path.open("xb") as saved:
+            values.tofile(saved)
+    return values
+
+
+def benchmark(native_hash, attempts, batch_size, workers, packed_hash=None, nonce_file=None):
     fixtures = mainnet_headers()
     proposals = []
     for header, nonce, expected in fixtures:
@@ -63,6 +85,11 @@ def benchmark(native_hash, attempts, batch_size, workers):
     selected = list(select_ranges(proposals))
     requested = sum(stop - start for _, start, stop in proposals)
     total = sum(stop - start for _, start, stop in selected)
+    if packed_hash is not None:
+        start = perf_counter()
+        nonce_buffer = packed_nonces(attempts, nonce_file)
+        nonce_address, _ = nonce_buffer.buffer_info()
+        print(f"Packed nonce buffer: {attempts * 4:,} bytes ready in {perf_counter() - start:.4f} s")
 
     def batches():
         for header, start, stop in selected:
@@ -81,9 +108,16 @@ def benchmark(native_hash, attempts, batch_size, workers):
         native_hash(prefix, start, count, output)
         return output.raw
 
+    def packed_batch(batch):
+        prefix, _, start, count = batch
+        output = ctypes.create_string_buffer(count * 32)
+        packed_hash(prefix, nonce_address + 4 * start, count, output)
+        return output.raw
+
     # Compare every digest in the selected workload outside the timing runs.
     for batch in batches():
-        if python_batch(batch) != native_batch(batch):
+        expected = python_batch(batch)
+        if expected != native_batch(batch) or (packed_hash is not None and expected != packed_batch(batch)):
             raise RuntimeError(f"Python and native output differ at nonce {batch[2]}")
 
     def measure(engine, pool=None):
@@ -102,11 +136,15 @@ def benchmark(native_hash, attempts, batch_size, workers):
     print(f"Selector skipped {requested - total:,} duplicate attempts from overlapping proposals")
     print(f"{batch_size:,} nonces per batch | median of 3 runs")
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for label, engine, executor in (
+        modes = [
             ("Python", python_batch, None),
             ("Native (1 worker)", native_batch, None),
             (f"Native ({workers} workers)", native_batch, pool),
-        ):
+        ]
+        if packed_hash is not None:
+            modes.extend([("Packed (1 worker)", packed_batch, None),
+                          (f"Packed ({workers} workers)", packed_batch, pool)])
+        for label, engine, executor in modes:
             seconds = median(measure(engine, executor) for _ in range(3))
             print(f"{label}: {total / seconds:,.0f} hashes/s")
 
@@ -116,13 +154,20 @@ def main():
     parser.add_argument("--attempts", type=int, default=1_000_000, help="nonces per header")
     parser.add_argument("--batch-size", type=int, default=32_768)
     parser.add_argument("--workers", type=int, default=min(os.cpu_count() or 1, 8))
+    parser.add_argument("--packed-nonces", action="store_true", help="also benchmark a reusable nonce buffer")
+    parser.add_argument("--nonce-file", type=Path, help="save or reuse a packed nonce file for this attempt count")
     args = parser.parse_args()
     if not 1 <= args.attempts <= UINT32 or args.batch_size < 1 or args.workers < 1:
         parser.error("attempts must be between 1 and 2^32 and batch size and workers must be positive")
     try:
         with TemporaryDirectory(prefix="btc-native-") as directory:
-            benchmark(build_native(directory), args.attempts, args.batch_size, args.workers)
-    except (OSError, subprocess.CalledProcessError, RuntimeError) as error:
+            native_hash = build_native(directory)
+            packed_hash = None
+            if args.packed_nonces or args.nonce_file is not None:
+                with TemporaryDirectory(prefix="btc-packed-") as packed_directory:
+                    packed_hash = build_native(packed_directory, "hash_packed")
+            benchmark(native_hash, args.attempts, args.batch_size, args.workers, packed_hash, args.nonce_file)
+    except (OSError, EOFError, ValueError, subprocess.CalledProcessError, RuntimeError) as error:
         parser.exit(1, f"{error}\n")
 
 

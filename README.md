@@ -194,3 +194,18 @@ and attempt cap. One starts at zero and the other starts at the parent block's
 winning nonce. It submits the zero-start candidate when available to keep the
 chain progression tied to that baseline. The test demonstrates live template
 and submission behavior at regtest difficulty.
+
+### Reuse prewritten nonce bytes
+
+```sh
+python3 native_bench.py --attempts 1000000 --workers 4 --packed-nonces
+python3 native_bench.py --attempts 1000000 --workers 4 --nonce-file /tmp/btc-nonces-1000000.bin
+```
+
+The first command builds a reusable four-byte-per-nonce buffer in memory.
+The second creates the specified file if absent and reads it on later runs.
+Use a separate named file for each attempt count. Both historical header jobs
+share the buffer and each worker gets a pointer into it. The benchmark reports
+buffer preparation separately from hashing and compares every digest with
+Python. Both paths prepare each header prefix, including its required nBits,
+before hashing.
