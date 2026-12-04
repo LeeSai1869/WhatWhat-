@@ -1,5 +1,6 @@
 """Offline Bitcoin header search and layered analyzer."""
 import argparse
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
@@ -91,6 +92,25 @@ class CurrentMemory:
     merkle_path: tuple[bytes, ...]
     selected_count: int
     filtered_count: int
+    allowed_versions: frozenset[int]
+    median_time_past: int
+    latest_timestamp: int
+
+    def rejection(self, header, expected_root):
+        """Check a proposal against the current job before hashing its header."""
+        if header.parent != self.header.parent:
+            return "wrong-job-parent"
+        if header.bits != self.header.bits:
+            return "bad-diffbits"
+        if header.version not in self.allowed_versions:
+            return "version-not-allowed"
+        if header.timestamp <= self.median_time_past:
+            return "time-too-old"
+        if header.timestamp > self.latest_timestamp:
+            return "time-too-new"
+        if header.root != expected_root:
+            return "bad-txnmrklroot"
+        return None
 
 
 def demo_coinbase_id(seed, extra_nonce):
@@ -105,8 +125,12 @@ def prepare_job(seed, permanent):
     path = coinbase_merkle_path(selected)
     root = stitch_merkle_root(demo_coinbase_id(seed, 0), path)
     header = Header(0x20000000, parent, root, 1_700_000_000, DEMO_BITS)
-    return CurrentMemory(header, target_from_bits(DEMO_BITS), path,
-                         len(selected), len(candidates) - len(selected))
+    return CurrentMemory(
+        header, target_from_bits(DEMO_BITS), path, len(selected),
+        len(candidates) - len(selected),
+        frozenset(range(header.version, header.version + 4)),
+        header.timestamp - 1, header.timestamp + 7200,
+    )
 
 
 class HeaderStitcher:
@@ -127,6 +151,7 @@ class TemporaryMemory:
     hits: int = 0
     best: tuple[int, int, Header] | None = None
     stages: list[tuple[str, int, int]] = field(default_factory=list)
+    rejected: Counter = field(default_factory=Counter)
 
     def record(self, digest, nonce, header, target):
         value = int.from_bytes(digest, "little")
@@ -139,12 +164,20 @@ class TemporaryMemory:
 
 def analyze(job, seed, scratch):
     original = job.header
+    probed = {original}
 
     def probe(label, incumbent, options):
         # Nonce zero is the probe. Carry the incumbent hash forward unchanged.
         best_value, best_header = incumbent
         before = scratch.attempts
-        for header in options:
+        for header, expected_root in options:
+            reason = job.rejection(header, expected_root)
+            if reason is None and header in probed:
+                reason = "duplicate-header"
+            if reason is not None:
+                scratch.rejected[reason] += 1
+                continue
+            probed.add(header)
             value = scratch.record(HeaderStitcher(header).hash(0), 0, header, job.target)
             if value < best_value:
                 best_value, best_header = value, header
@@ -152,17 +185,31 @@ def analyze(job, seed, scratch):
         return best_value, best_header
 
     first = scratch.record(HeaderStitcher(original).hash(0), 0, original, job.target)
-    selected = probe("version", (first, original), (
-        replace(original, version=original.version + i) for i in range(1, 4)
+    selected = probe("fixed fields", (first, original), (
+        (header, original.root) for header in (
+            original,
+            replace(original, parent=bytes(32)),
+            replace(original, bits=original.bits + 1),
+            replace(original, root=bytes(32)),
+        )
+    ))
+    selected = probe("version", selected, (
+        (replace(original, version=original.version + i), original.root) for i in (-1, 1, 2, 3)
     ))
     header = selected[1]
     selected = probe("timestamp", selected, (
-        replace(header, timestamp=header.timestamp + i) for i in range(1, 4)
+        (replace(header, timestamp=timestamp), header.root) for timestamp in (
+            job.median_time_past, header.timestamp + 1, header.timestamp + 2,
+            header.timestamp + 3, job.latest_timestamp + 1,
+        )
     ))
     header = selected[1]
-    _, header = probe("Merkle root", selected, (
-        replace(header, root=stitch_merkle_root(demo_coinbase_id(seed, i), job.merkle_path))
+    roots = (
+        stitch_merkle_root(demo_coinbase_id(seed, i), job.merkle_path)
         for i in range(1, 4)
+    )
+    _, header = probe("Merkle root", selected, (
+        (replace(header, root=root), root) for root in roots
     ))
     return header
 
@@ -170,6 +217,11 @@ def analyze(job, seed, scratch):
 def run(job, seed, budget, layered):
     scratch = TemporaryMemory()
     start = perf_counter()
+    reason = job.rejection(job.header, stitch_merkle_root(
+        demo_coinbase_id(seed, 0), job.merkle_path
+    ))
+    if reason is not None:
+        raise ValueError(f"Invalid starting header ({reason})")
     header = analyze(job, seed, scratch) if layered else job.header
     stitcher = HeaderStitcher(header)
     first_nonce = int(layered)
@@ -220,6 +272,10 @@ def main():
               f"{seconds:.3f} s | {result.attempts / seconds:,.0f} hashes/s")
         for stage, count, value in result.stages:
             print(f"  {stage:12} {count} additional probes | best {value:064x}")
+        if result.rejected:
+            print(f"  Skipped before hashing ({result.rejected.total()}): "
+                  + ", ".join(f"{reason}={count}" for reason, count in sorted(result.rejected.items())))
+        print(f"  Above target after hashing: {result.attempts - result.hits:,}")
         value, nonce, header = result.best
         print(f"  Lowest hash {value:064x} (nonce {nonce})")
         print(f"  Header {(header.prefix() + pack('<I', nonce)).hex()}")

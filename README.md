@@ -35,3 +35,17 @@ The search uses synthetic transaction IDs, header choices, and an easy target.
 The genesis check verifies serialization, hashing and target comparison using
 a real header. The app runs locally without a node or pool connection, and
 does not build transaction bodies or submit blocks.
+
+## Candidate preflight
+
+The analyzer checks the selected parent, required `nBits`, allowed versions,
+timestamp window, and root derived for the candidate's synthetic body before
+hashing any probe. It counts duplicate probes by complete header, including
+the fixed probe nonce. Sweep nonces are unique by construction and generated
+on demand.
+
+The demo deliberately includes seven invalid or duplicate proposals to show
+the rejection counts. These use zero header hash attempts. Above-target hashes
+are reported separately and count toward the hash budget. The version set and
+time bounds are synthetic job settings. Full transaction and block validation
+would require Bitcoin Core and a real chain context.
