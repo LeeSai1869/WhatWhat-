@@ -10,6 +10,7 @@ from math import isfinite
 import subprocess
 from pathlib import Path
 from struct import pack
+from statistics import median
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import perf_counter, sleep
@@ -22,6 +23,7 @@ from miner import (
 )
 from native_bench import build_native
 from nonce_ledger import NonceLedger
+from mining_odds import attempts_for_chance, per_hash_probability
 
 
 def compact_size(value):
@@ -305,6 +307,7 @@ def bitcoin_cli(executable, datadir, rpc_port=None):
 
 def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None, ledger=None,
               checkpoint=None):
+    report_odds = getattr(args, "report_odds", False)
     wins = {"Zero": 0, "Previous": 0, "Tie": 0, "Neither": 0}
     hash_pair = lru_cache(maxsize=16_384)(double_sha)
     accepted = 0
@@ -315,6 +318,9 @@ def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None, l
     refresh_started = None
     started_at = perf_counter()
     first_acceptance = None
+    first_report = None
+    sample_attempts = []
+    sample_seconds = []
     while accepted < args.blocks:
         template = json.loads(call("getblocktemplate", '{"rules":["segwit"]}'))
         parent = template["previousblockhash"]
@@ -340,6 +346,7 @@ def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None, l
             check(0)
             before = hash_pair.cache_info().hits
             prepared = prepare_template(template, payout_script, hash_pair, path_cache)
+            prepared_at = perf_counter()
             if refresh_started is not None:
                 print(f"Replacement job prepared in {(perf_counter() - refresh_started) * 1000:,.1f} ms")
                 refresh_started = None
@@ -366,6 +373,7 @@ def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None, l
             else:
                 candidate = search()
             block, block_id, attempts, seconds = candidate
+            found_at = perf_counter()
             check(completed or attempts, force=True)
             response = call("submitblock", stdin=block.hex() + "\n")
             if response and response != "null":
@@ -385,6 +393,11 @@ def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None, l
         accepted += 1
         if first_acceptance is None:
             first_acceptance = perf_counter() - started_at
+            if report_odds:
+                first_report = prepared_at - started_at, found_at - started_at, attempts, prepared[2]
+        if report_odds:
+            sample_attempts.append(attempts)
+            sample_seconds.append(seconds)
         fresh_hashes += attempts
         mining_seconds += seconds
         if args.compare_starts:
@@ -407,6 +420,17 @@ def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None, l
     print(f"Tip switches: {switches:,} | hashes on discarded jobs: {discarded_hashes:,}")
     if path_cache is not None:
         print(f"Persistent Merkle paths: {path_cache.hits:,} hits, {path_cache.misses:,} misses")
+    if first_report is not None:
+        prepared_after, found_after, attempts, target = first_report
+        probability = per_hash_probability(target)
+        print(f"First accepted job ready after {prepared_after:.3f} s; qualifying result returned "
+              f"after {found_after:.3f} s and {attempts:,} search hashes")
+        print(f"First job target: {probability:.2%} per fresh hash | "
+              f"expected {1 / probability:.2f} hashes | "
+              f"95% chance within {attempts_for_chance(probability, 0.95):,} hashes")
+        print(f"Across {len(sample_attempts):,} accepted jobs: "
+              f"median {median(sample_attempts):g} completed hashes and "
+              f"{median(sample_seconds) * 1000:,.2f} ms per search")
 
 
 class BenchmarkFinished(Exception):
@@ -571,6 +595,8 @@ def main():
                         help="local SQLite file for compact single-miner checkpoints")
     parser.add_argument("--compare-starts", action="store_true",
                         help="compare zero with the previous block's nonce on each regtest template")
+    parser.add_argument("--report-odds", action="store_true",
+                        help="report first-result timings and the target's theoretical odds")
     args = parser.parse_args()
     if min(args.blocks, args.batch_size, args.workers) < 1 or not 1 <= args.attempts <= UINT32:
         parser.error("blocks, batch size and workers must be positive and attempts must be between 1 and 2^32")
@@ -595,6 +621,8 @@ def main():
         args.work_log is not None or args.compare_starts or args.benchmark_only
     ):
         parser.error("--checkpoint-log applies only to ordinary block searches without --work-log")
+    if args.report_odds and (args.benchmark_only or args.compare_starts):
+        parser.error("--report-odds applies only to ordinary block searches")
 
     call = bitcoin_cli(args.bitcoin_cli, args.datadir)
     try:

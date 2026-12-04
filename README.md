@@ -451,3 +451,25 @@ processes sharing assignments, use the lease-based work log instead.
 
 To measure both logs against the baseline, add `--compare-compact` to the
 work-log benchmark. All three measurements use temporary files.
+
+## Report time to the first candidate and block
+
+```sh
+python3 regtest.py --engine native --workers 4 --batch-size 32768 \
+  --blocks 40 --report-odds
+```
+
+The report separates time to prepare the first accepted job, time to return
+its qualifying result, and time to Bitcoin Core acceptance. Counts include
+the parallel batches that finished by the time the result was returned.
+The theoretical per-hash probability comes from the target in the template.
+
+To estimate proof-of-work odds at a different target using a measured hash
+rate, use a known nBits value or the last header in a downloaded archive:
+
+```sh
+python3 mining_odds.py --archive /path/to/btc.archive.bin --hash-rate 47690470
+```
+
+An archive supplies a historical target. The estimate assumes a constant
+target and rate and does not require a node or submit blocks.
