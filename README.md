@@ -224,3 +224,16 @@ identical headers. The benchmark measures hashing separately using the native
 worker and reports the sum of the two medians as an estimate of total time.
 The transaction lists and parent changes are synthetic; input fixture
 generation and validation of transaction eligibility are outside the timer.
+
+For partially overlapping lists, run:
+
+```sh
+python3 prepare_bench.py --changed-txids 64
+```
+
+Each synthetic parent replaces 64 evenly spaced transaction IDs in the same
+base list. No two complete lists match. An additional mode caches Merkle
+branches by their ordered pair of child hashes and reports hits and misses.
+Changing transaction order or alignment can reduce the cache hit rate.
+All modes use the same version and nBits and the same nonce sweep. The shared
+modes pre-encode fixed header fields before assembling each candidate prefix.

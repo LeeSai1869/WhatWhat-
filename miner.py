@@ -52,7 +52,7 @@ def select_transactions(candidates, confirmed, permanent):
     return tuple(dict.fromkeys(txid for txid in candidates if txid not in excluded))
 
 
-def coinbase_merkle_path(txids):
+def coinbase_merkle_path(txids, hash_pair=double_sha):
     # Index zero is reserved for the coinbase and never enters a cached sibling.
     level = [bytes(32), *txids]
     path = []
@@ -61,7 +61,7 @@ def coinbase_merkle_path(txids):
         if len(level) % 2:
             level.append(level[-1])
         level = [bytes(32)] + [
-            double_sha(level[i] + level[i + 1]) for i in range(2, len(level), 2)
+            hash_pair(level[i] + level[i + 1]) for i in range(2, len(level), 2)
         ]
     return tuple(path)
 
