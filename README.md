@@ -209,3 +209,18 @@ share the buffer and each worker gets a pointer into it. The benchmark reports
 buffer preparation separately from hashing and compares every digest with
 Python. Both paths prepare each header prefix, including its required nBits,
 before hashing.
+
+## Parent and coinbase preparation benchmark
+
+```sh
+python3 prepare_bench.py
+```
+
+Compare rebuilding the Merkle path for every coinbase, caching it once per
+parent, and sharing it across parents when the ordered transaction IDs match.
+The shared mode also pre-encodes the fixed header fields per parent. Every
+timed preparation run starts with an empty cache and produces byte-for-byte
+identical headers. The benchmark measures hashing separately using the native
+worker and reports the sum of the two medians as an estimate of total time.
+The transaction lists and parent changes are synthetic; input fixture
+generation and validation of transaction eligibility are outside the timer.
