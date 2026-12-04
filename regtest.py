@@ -80,6 +80,8 @@ def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha):
     transactions = template["transactions"]
     txids = [bytes.fromhex(tx["txid"])[::-1] for tx in transactions]
     wtxids = [bytes.fromhex(tx["hash"])[::-1] for tx in transactions]
+    if len(set(txids)) != len(txids):
+        raise ValueError("Bitcoin Core template contains duplicate transaction IDs")
     reserved = bytes(32)
     commitment = None
     if transactions and "default_witness_commitment" in template:

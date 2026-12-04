@@ -344,3 +344,18 @@ that are equal to or below their immediate parent's. The archive has no
 block receipt times, so it cannot replay the node's future-time check.
 The regtest miner uses the node template's curtime and checks its mintime
 before hashing.
+
+## Audit historical block combinations
+
+```sh
+python3 body_audit.py --start 1 --end 3 --output regtest-body-audit.jsonl
+```
+
+Select heights already on your regtest node. The audit recomputes each Merkle
+root from the ordered transaction IDs, reconstructs and checks each block
+header, and counts repeated fields. Its body ID identifies the ordered list of
+transaction IDs, including the coinbase. The optional export records that ID,
+the root, and the accepted block and parent hashes. It does not record witness
+bytes or create a global exclusion list. A different parent gives a different
+candidate header even if a field or the body commitment matches an earlier job.
+The miner checks template transaction IDs for duplicates before Merkle work.
