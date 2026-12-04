@@ -434,3 +434,20 @@ temporary SQLite database and verifies its recorded count. Both runs use
 the benchmark's zero target. They do not submit blocks or touch your
 persistent work log. The reported throughput change uses hashes verified
 against the observed tip and is specific to your hardware and filesystem.
+
+### Compact checkpoints for one miner process
+
+```sh
+python3 regtest.py --checkpoint-log "$HOME/btc-miner-checkpoint.sqlite3" --blocks 3
+```
+
+A compact checkpoint keeps one row per exact header prefix. The row stores the
+next untested nonce, the last save time, and a winning nonce when found. The
+miner assigns disjoint ranges in each wave and saves every 32 completed
+waves, plus when it finishes or finds a winner. An abrupt stop may repeat
+up to 32 waves. At four workers and 32,768 nonces per worker that is at most
+4,194,304 nonces. One miner process can hold the file at a time. For multiple
+processes sharing assignments, use the lease-based work log instead.
+
+To measure both logs against the baseline, add `--compare-compact` to the
+work-log benchmark. All three measurements use temporary files.

@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from time import perf_counter, sleep
 
+from compact_checkpoint import CHECKPOINT_WAVES, open_checkpoint
 from merkle_cache import MerklePathCache
 from miner import (
     Header, HeaderStitcher, UINT32, coinbase_merkle_path, double_sha,
@@ -134,7 +135,7 @@ def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha, path
     return header, body, target
 
 
-def mine_prepared(prepared, budget, batch_size, first_nonce=0, check=None):
+def mine_prepared(prepared, budget, batch_size, first_nonce=0, check=None, progress=None):
     header, body, target = prepared
     stitcher = HeaderStitcher(header)
     start = perf_counter()
@@ -150,12 +151,14 @@ def mine_prepared(prepared, budget, batch_size, first_nonce=0, check=None):
             if int.from_bytes(digest, "little") <= target:
                 block = header.prefix() + encoded + body
                 return block, digest[::-1].hex(), attempt, perf_counter() - start
+        if progress is not None:
+            progress(min(offset + batch_size, budget))
     if check is not None:
         check(budget, force=True)
     raise NoQualifyingNonce(f"No qualifying nonce in {budget:,} attempts")
 
 
-def mine_native(prepared, budget, batch_size, first_nonce, check, scan, pool, workers):
+def mine_native(prepared, budget, batch_size, first_nonce, check, scan, pool, workers, progress=None):
     header, body, target = prepared
     prefix = header.prefix()
     target_bytes = target.to_bytes(32, "little")
@@ -174,6 +177,8 @@ def mine_native(prepared, budget, batch_size, first_nonce, check, scan, pool, wo
         offsets = range(wave, min(wave + stride, budget), batch_size)
         results = list(pool.map(scan_batch, offsets))
         attempts += sum(result[2] for result in results)
+        if progress is not None and all(not result[1] for result in results):
+            progress(attempts)
         check(attempts)
         for offset, hit, _, digest in results:
             if hit:
@@ -235,6 +240,50 @@ def mine_checkpointed(prepared, budget, batch_size, check, scan, pool, workers, 
                 raise NoQualifyingNonce(f"No qualifying nonce in {budget:,} completed attempts")
 
 
+def mine_compact(prepared, budget, batch_size, check, scan, pool, workers, checkpoint):
+    header, body, target = prepared
+    prefix = header.prefix()
+    start = perf_counter()
+    next_nonce, winner = checkpoint.load(prefix)
+    if next_nonce:
+        print(f"Compact checkpoint: skipping {min(next_nonce, budget):,} completed attempts", flush=True)
+    if winner is not None and winner < budget:
+        encoded = pack("<I", winner)
+        digest = double_sha(prefix + encoded)
+        if int.from_bytes(digest, "little") > target:
+            raise ValueError("Saved nonce does not satisfy the current target")
+        check(0, force=True)
+        return prefix + encoded + body, digest[::-1].hex(), 0, perf_counter() - start
+    if next_nonce >= budget:
+        check(0, force=True)
+        raise NoQualifyingNonce(f"No qualifying nonce in {budget:,} completed attempts")
+
+    latest = saved = next_nonce
+    waves = 0
+
+    def progress(completed):
+        nonlocal latest, saved, waves
+        latest = next_nonce + completed
+        waves += 1
+        if waves == CHECKPOINT_WAVES:
+            checkpoint.save(prefix, latest)
+            saved = latest
+            waves = 0
+
+    try:
+        if scan is None:
+            result = mine_prepared(prepared, budget - next_nonce, batch_size, next_nonce, check, progress)
+        else:
+            result = mine_native(prepared, budget - next_nonce, batch_size, next_nonce,
+                                 check, scan, pool, workers, progress)
+    finally:
+        if latest != saved:
+            checkpoint.save(prefix, latest)
+    winner = int.from_bytes(result[0][76:80], "little")
+    checkpoint.save(prefix, winner + 1, winner)
+    return result
+
+
 def bitcoin_cli(executable, datadir, rpc_port=None):
     command = [executable, "-regtest"]
     if datadir is not None:
@@ -254,7 +303,8 @@ def bitcoin_cli(executable, datadir, rpc_port=None):
     return call
 
 
-def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None, ledger=None):
+def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None, ledger=None,
+              checkpoint=None):
     wins = {"Zero": 0, "Previous": 0, "Tie": 0, "Neither": 0}
     hash_pair = lru_cache(maxsize=16_384)(double_sha)
     accepted = 0
@@ -275,6 +325,9 @@ def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None, l
             def check_search(attempts, *, force=False):
                 check(completed + attempts, force=force)
 
+            if checkpoint is not None:
+                return mine_compact(prepared, args.attempts, args.batch_size, check_search,
+                                    scan, pool, workers, checkpoint)
             if ledger is not None:
                 return mine_checkpointed(prepared, args.attempts, args.batch_size, check_search,
                                          scan, pool, workers if scan is not None else 1, ledger)
@@ -360,7 +413,8 @@ class BenchmarkFinished(Exception):
     pass
 
 
-def sustained_load(call, args, payout_script, scan, pool, workers, path_cache=None, ledger=None):
+def sustained_load(call, args, payout_script, scan, pool, workers, path_cache=None, ledger=None,
+                   checkpoint=None):
     stop = Event()
     hash_pair = lru_cache(maxsize=16_384)(double_sha)
     forced_blocks = 0
@@ -405,7 +459,10 @@ def sustained_load(call, args, payout_script, scan, pool, workers, path_cache=No
                         refresh_times.append(perf_counter() - refresh_started)
                         refresh_started = None
                     prepared = (header, body, 0)
-                    if ledger is not None:
+                    if checkpoint is not None:
+                        mine_compact(prepared, UINT32, args.batch_size, check, scan, pool,
+                                     workers, checkpoint)
+                    elif ledger is not None:
                         mine_checkpointed(prepared, UINT32, args.batch_size, check, scan, pool,
                                            workers if scan is not None else 1, ledger)
                     elif scan is None:
@@ -471,6 +528,21 @@ def compare_work_log(call, args, payout_script, scan, pool, workers):
     difference = (checkpointed / baseline - 1) * 100
     print(f"\nVerified {saved:,} completed hashes in the temporary log")
     print(f"Throughput change with checkpointing: {difference:+.1f}%")
+    if args.compare_compact:
+        print("\nWith a temporary compact checkpoint", flush=True)
+        with TemporaryDirectory(prefix="btc-compact-bench-") as directory:
+            with open_checkpoint(Path(directory) / "checkpoint.sqlite3") as checkpoint:
+                compact, total, switches = sustained_load(
+                    call, args, payout_script, scan, pool, workers, checkpoint=checkpoint
+                )
+                saved = checkpoint.total_completed()
+                writes = checkpoint.writes
+        if switches or call("getbestblockhash") != tip:
+            raise ValueError("The tip changed during the compact run; rerun on a steady regtest tip")
+        if saved != total:
+            raise RuntimeError(f"Compact checkpoint saved {saved:,} of {total:,} measured hashes")
+        print(f"Verified {saved:,} completed hashes in {writes:,} checkpoint writes")
+        print(f"Throughput change with compact checkpoints: {(compact / baseline - 1) * 100:+.1f}%")
 
 
 def main():
@@ -488,11 +560,15 @@ def main():
                         help="stop after the sustained measurement")
     parser.add_argument("--compare-work-log", action="store_true",
                         help="compare sustained hashing with and without a temporary work log")
+    parser.add_argument("--compare-compact", action="store_true",
+                        help="also measure the compact checkpoint in the work-log comparison")
     parser.add_argument("--force-tip-every", type=float, default=0,
                         help="during measurement, generate a regtest block at this interval in seconds")
     parser.add_argument("--payout-address", help="Bitcoin Core regtest address for block rewards")
     parser.add_argument("--merkle-cache", type=Path, help="local SQLite file for reusable Merkle paths")
     parser.add_argument("--work-log", type=Path, help="local SQLite file for completed nonce ranges")
+    parser.add_argument("--checkpoint-log", type=Path,
+                        help="local SQLite file for compact single-miner checkpoints")
     parser.add_argument("--compare-starts", action="store_true",
                         help="compare zero with the previous block's nonce on each regtest template")
     args = parser.parse_args()
@@ -513,6 +589,12 @@ def main():
                      "and batches of at most 32768 without other experiments")
     if args.work_log is not None and (args.compare_starts or args.benchmark_only):
         parser.error("--work-log applies only to ordinary block searches")
+    if args.compare_compact and not args.compare_work_log:
+        parser.error("--compare-compact requires --compare-work-log")
+    if args.checkpoint_log is not None and (
+        args.work_log is not None or args.compare_starts or args.benchmark_only
+    ):
+        parser.error("--checkpoint-log applies only to ordinary block searches without --work-log")
 
     call = bitcoin_cli(args.bitcoin_cli, args.datadir)
     try:
@@ -529,12 +611,15 @@ def main():
         with ExitStack() as stack:
             path_cache = None
             ledger = None
+            checkpoint = None
             if args.merkle_cache is not None:
                 connection = stack.enter_context(closing(sqlite3.connect(args.merkle_cache)))
                 path_cache = MerklePathCache(connection)
             if args.work_log is not None:
                 connection = stack.enter_context(closing(sqlite3.connect(args.work_log)))
                 ledger = NonceLedger(connection)
+            if args.checkpoint_log is not None:
+                checkpoint = stack.enter_context(open_checkpoint(args.checkpoint_log))
             scan = None
             pool = None
             if args.engine != "python":
@@ -557,7 +642,7 @@ def main():
             elif args.benchmark_seconds:
                 sustained_load(call, args, payout_script, scan, pool, workers, path_cache)
             if not args.benchmark_only:
-                run_miner(call, args, payout_script, scan, pool, workers, path_cache, ledger)
+                run_miner(call, args, payout_script, scan, pool, workers, path_cache, ledger, checkpoint)
     except FileNotFoundError:
         parser.exit(1, "Bitcoin Core bitcoin-cli not found. Install it or pass --bitcoin-cli PATH.\n")
     except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError, subprocess.TimeoutExpired) as error:
