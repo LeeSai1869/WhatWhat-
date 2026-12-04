@@ -397,3 +397,9 @@ keeps the latest 512 inserted paths. The same path can be reused after a
 restart and for different coinbases. Witness paths use the ordered witness
 IDs. The miner still uses the current Bitcoin Core template for eligibility.
 A cache entry with a damaged checksum is rebuilt from the template.
+
+Template preparation first checks that the parent is still active, then
+checks the fixed header fields and transaction identifiers before looking up
+or building Merkle paths. The finished header prefix is shared by workers;
+nonce ranges stream in bounded batches so queued work can be dropped when
+the tip changes.

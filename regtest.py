@@ -76,12 +76,25 @@ def tip_guard(call, parent):
 
 
 def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha, path_cache=None):
+    # Reject invalid fixed fields before touching transaction data or the path cache.
+    parent = bytes.fromhex(template["previousblockhash"])
+    if len(parent) != 32:
+        raise ValueError("Node template parent must be a 32-byte block hash")
     timestamp = template["curtime"]
     if not 0 <= timestamp < UINT32 or timestamp < template.get("mintime", 0):
         raise ValueError("Node template time is outside the allowed timestamp range")
+    bits = int(template["bits"], 16)
+    if not 0 <= bits < UINT32:
+        raise ValueError("Node template nBits must fit in four bytes")
+    target = target_from_bits(bits)
+    if target != int(template["target"], 16):
+        raise ValueError("Node template target differs from nBits")
+
     transactions = template["transactions"]
     txids = [bytes.fromhex(tx["txid"])[::-1] for tx in transactions]
     wtxids = [bytes.fromhex(tx["hash"])[::-1] for tx in transactions]
+    if any(len(identifier) != 32 for ids in (txids, wtxids) for identifier in ids):
+        raise ValueError("Node template contains a transaction ID of the wrong length")
     if len(set(txids)) != len(txids):
         raise ValueError("Bitcoin Core template contains duplicate transaction IDs")
 
@@ -112,14 +125,11 @@ def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha, path
     )
     header = Header(
         template["version"] % UINT32,
-        bytes.fromhex(template["previousblockhash"])[::-1],
+        parent[::-1],
         root,
         timestamp,
-        int(template["bits"], 16),
+        bits,
     )
-    target = target_from_bits(header.bits)
-    if target != int(template["target"], 16):
-        raise ValueError("Node template target differs from nBits")
     return header, body, target
 
 
@@ -208,12 +218,6 @@ def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None):
         template = json.loads(call("getblocktemplate", '{"rules":["segwit"]}'))
         parent = template["previousblockhash"]
         check = tip_guard(call, parent)
-        before = hash_pair.cache_info().hits
-        prepared = prepare_template(template, payout_script, hash_pair, path_cache)
-        if refresh_started is not None:
-            print(f"Replacement job prepared in {(perf_counter() - refresh_started) * 1000:,.1f} ms")
-            refresh_started = None
-        reused = hash_pair.cache_info().hits - before
         completed = 0
 
         def search(first_nonce=0):
@@ -226,6 +230,13 @@ def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None):
                                check_search, scan, pool, workers)
 
         try:
+            check(0)
+            before = hash_pair.cache_info().hits
+            prepared = prepare_template(template, payout_script, hash_pair, path_cache)
+            if refresh_started is not None:
+                print(f"Replacement job prepared in {(perf_counter() - refresh_started) * 1000:,.1f} ms")
+                refresh_started = None
+            reused = hash_pair.cache_info().hits - before
             if args.compare_starts:
                 parent_header = json.loads(call("getblockheader", parent))
                 candidates = []
@@ -320,24 +331,25 @@ def sustained_load(call, args, payout_script, scan, pool, workers, path_cache=No
                 if forcing is not None and forcing.done():
                     forcing.result()
                 template = json.loads(call("getblocktemplate", '{"rules":["segwit"]}'))
-                header, body, _ = prepare_template(template, payout_script, hash_pair, path_cache)
                 check_tip = tip_guard(call, template["previousblockhash"])
                 verified = 0
 
                 def check(attempts, *, force=False):
-                    nonlocal verified, refresh_started
+                    nonlocal verified
                     expired = perf_counter() >= deadline
                     if check_tip(attempts, force=force or expired):
                         verified = attempts
-                        if refresh_started is not None:
-                            refresh_times.append(perf_counter() - refresh_started)
-                            refresh_started = None
                     if expired:
                         raise BenchmarkFinished
 
                 # The zero target lets the regular loop run without stopping on
                 # regtest's easy target. Nothing from this phase is submitted.
                 try:
+                    check_tip(0)
+                    header, body, _ = prepare_template(template, payout_script, hash_pair, path_cache)
+                    if refresh_started is not None:
+                        refresh_times.append(perf_counter() - refresh_started)
+                        refresh_started = None
                     prepared = (header, body, 0)
                     if scan is None:
                         mine_prepared(prepared, UINT32, args.batch_size, check=check)
