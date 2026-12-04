@@ -1,6 +1,6 @@
 """Replay Bitcoin mainnet nBits rules using consecutive raw 80-byte headers."""
 import argparse
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 from struct import unpack_from
 
@@ -32,7 +32,7 @@ def next_bits(previous_bits, first_timestamp, last_timestamp):
     return compact_target(target)
 
 
-def replay(path):
+def replay(path, check_timestamps=False):
     genesis_id = mainnet_headers()[0][2]
     frequencies = Counter()
     previous_digest = bytes(32)
@@ -45,6 +45,10 @@ def replay(path):
     first_change = None
     last_change = None
     anchored = False
+    recent = deque(maxlen=11)
+    older_than_parent = 0
+    equal_to_parent = 0
+    smallest_margin = None
 
     with path.open("rb") as headers:
         for height, header in enumerate(iter(lambda: headers.read(80), b"")):
@@ -53,6 +57,17 @@ def replay(path):
             if header[4:36] != previous_digest:
                 raise ValueError(f"Broken parent link at height {height}")
             timestamp, observed_bits = unpack_from("<II", header, 68)
+            if check_timestamps:
+                if recent:
+                    ordered = sorted(recent)
+                    median_time_past = ordered[len(ordered) // 2]
+                    margin = timestamp - median_time_past
+                    if margin <= 0:
+                        raise ValueError(f"Timestamp does not exceed median time past at height {height}")
+                    smallest_margin = margin if smallest_margin is None else min(smallest_margin, margin)
+                    older_than_parent += timestamp < recent[-1]
+                    equal_to_parent += timestamp == recent[-1]
+                recent.append(timestamp)
             boundary = height > 0 and height % INTERVAL == 0
             expected = (next_bits(previous_bits, first_timestamp, previous_timestamp)
                         if boundary else previous_bits)
@@ -96,14 +111,19 @@ def replay(path):
     print("Most common nBits values by accepted block count:")
     for bits, blocks in frequencies.most_common(5):
         print(f"  {bits:08x}: {blocks:,} blocks")
+    if check_timestamps:
+        print(f"Median-time-past checks passed: {count - 1:,}")
+        print(f"Older than parent: {older_than_parent:,} | equal to parent: {equal_to_parent:,}")
+        print(f"Smallest margin above median time past: {smallest_margin} second(s)")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("headers", type=Path, help="raw mainnet header archive starting at genesis")
+    parser.add_argument("--timestamps", action="store_true", help="check historical median time past")
     args = parser.parse_args()
     try:
-        replay(args.headers)
+        replay(args.headers, args.timestamps)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

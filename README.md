@@ -324,3 +324,23 @@ at the observed tip checks and an upper bound on hashes that may have run on
 a superseded job since the last successful check. Tip-switch time is measured
 from detection until the new job is prepared and checked. The second phase
 uses the real regtest target and submits three blocks paying the wallet.
+
+## Merkle-root selection and block timestamps
+
+```sh
+python3 merkle_bench.py --jobs 200
+python3 difficulty_replay.py /path/to/btc.archive.bin --timestamps
+```
+
+The Merkle experiment keeps the parent, version, nBits, timestamp, and
+ordered non-coinbase transactions fixed. It varies only the coinbase extra
+nonce. Both arms pay for the same probes, then compare a predesignated root
+with the best-scoring root on fresh nonces. A hit during the common probe
+phase is reported separately from the held-out result.
+
+The timestamp audit checks that each header's Unix timestamp exceeds the
+median of up to 11 preceding block timestamps. It also counts timestamps
+that are equal to or below their immediate parent's. The archive has no
+block receipt times, so it cannot replay the node's future-time check.
+The regtest miner uses the node template's curtime and checks its mintime
+before hashing.

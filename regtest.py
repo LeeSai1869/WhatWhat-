@@ -74,6 +74,9 @@ def tip_guard(call, parent):
 
 
 def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha):
+    timestamp = template["curtime"]
+    if not 0 <= timestamp < UINT32 or timestamp < template.get("mintime", 0):
+        raise ValueError("Node template time is outside the allowed timestamp range")
     transactions = template["transactions"]
     txids = [bytes.fromhex(tx["txid"])[::-1] for tx in transactions]
     wtxids = [bytes.fromhex(tx["hash"])[::-1] for tx in transactions]
@@ -101,7 +104,7 @@ def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha):
         template["version"] % UINT32,
         bytes.fromhex(template["previousblockhash"])[::-1],
         root,
-        template["curtime"],
+        timestamp,
         int(template["bits"], 16),
     )
     target = target_from_bits(header.bits)
