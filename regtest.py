@@ -9,7 +9,7 @@ from time import perf_counter
 from miner import Header, HeaderStitcher, UINT32, double_sha, target_from_bits
 
 
-def coinbase(height, reward):
+def coinbase(height, reward, payout_script=b"\x51"):
     if 1 <= height <= 16:
         height_script = bytes([0x50 + height])
     else:
@@ -17,20 +17,20 @@ def coinbase(height, reward):
         height_script = bytes([len(encoded)]) + encoded
     script_sig = height_script + b"\x00"
 
-    # OP_TRUE pays into a spendable output on the local test chain.
+    # OP_TRUE is the default for tests that do not use a wallet.
     return (
         pack("<I", 1) + b"\x01" + bytes(32) + b"\xff" * 4
         + bytes([len(script_sig)]) + script_sig + b"\xff" * 4
-        + b"\x01" + pack("<Q", reward) + b"\x01\x51" + bytes(4)
+        + b"\x01" + pack("<Q", reward) + bytes([len(payout_script)]) + payout_script + bytes(4)
     )
 
 
-def mine_template(template, budget, batch_size):
+def mine_template(template, budget, batch_size, payout_script=b"\x51"):
     # This transaction writer builds a coinbase-only block. Leave the template's
     # fee accounting and witness commitments to a future transaction writer.
     if template["transactions"]:
         raise ValueError("Use a regtest node with an empty mempool for this coinbase-only test")
-    tx = coinbase(template["height"], template["coinbasevalue"])
+    tx = coinbase(template["height"], template["coinbasevalue"], payout_script)
     header = Header(
         template["version"] % UINT32,
         bytes.fromhex(template["previousblockhash"])[::-1],
@@ -74,6 +74,7 @@ def main():
     parser.add_argument("--blocks", type=int, default=3)
     parser.add_argument("--attempts", type=int, default=10_000, help="maximum hashes per block")
     parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--payout-address", help="Bitcoin Core regtest address for block rewards")
     args = parser.parse_args()
     if args.blocks < 1 or args.batch_size < 1 or not 1 <= args.attempts <= UINT32:
         parser.error("blocks and batch size must be positive and attempts must be between 1 and 2^32")
@@ -82,9 +83,18 @@ def main():
     try:
         if json.loads(call("getblockchaininfo"))["chain"] != "regtest":
             raise ValueError("The connected node must be on regtest")
+        payout_script = b"\x51"
+        if args.payout_address is not None:
+            address = json.loads(call("validateaddress", args.payout_address))
+            if not address["isvalid"]:
+                raise ValueError("Bitcoin Core rejected the payout address for regtest")
+            payout_script = bytes.fromhex(address["scriptPubKey"])
+            print(f"Regtest payout address: {address['address']}", flush=True)
         for _ in range(args.blocks):
             template = json.loads(call("getblocktemplate", '{"rules":["segwit"]}'))
-            block, block_id, attempts, seconds = mine_template(template, args.attempts, args.batch_size)
+            block, block_id, attempts, seconds = mine_template(
+                template, args.attempts, args.batch_size, payout_script
+            )
             response = call("submitblock", block.hex())
             if response and response != "null":
                 raise ValueError(f"Bitcoin Core rejected block {block_id}: {response}")

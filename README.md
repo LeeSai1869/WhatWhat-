@@ -96,6 +96,19 @@ Then select option 2 in the app or run the following in the checkout:
 python3 regtest.py --blocks 3
 ```
 
+To receive the test rewards in your wallet, generate an address and paste it
+into the prompt in option 2, or pass it on the command line:
+
+```sh
+address=$(bitcoin-cli -regtest -rpcwallet=btc-miner-test getnewaddress)
+python3 regtest.py --blocks 3 --payout-address="$address"
+bitcoin-cli -regtest -rpcwallet=btc-miner-test getbalances
+```
+
+Bitcoin Core validates the address before the app mines any blocks. New
+wallet rewards appear under `mine.immature` before they mature. Leaving the
+launcher prompt blank uses the default test output.
+
 Use `--bitcoin-cli /path/to/bitcoin-cli` or `--datadir /path/to/data` if
 needed. The script reads Bitcoin Core's template, builds a coinbase-only
 block, hashes nonce batches until it finds a valid candidate, submits it,

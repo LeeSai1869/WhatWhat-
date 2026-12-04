@@ -9,7 +9,14 @@ printf '4) Quit\n\n'
 read -r -p 'Choose an option: ' choice
 case "$choice" in
     1) python3 miner.py --mainnet-batch --attempts 1000000 --batch-size 4096 ;;
-    2) python3 regtest.py --blocks 3 ;;
+    2)
+        read -r -p 'Regtest receiving address (Return for test output): ' address || exit 1
+        if [[ -n "$address" ]]; then
+            python3 regtest.py --blocks 3 --payout-address="$address"
+        else
+            python3 regtest.py --blocks 3
+        fi
+        ;;
     3) python3 miner.py --verify-genesis ;;
     4) exit 0 ;;
     *) printf 'Unknown option.\n' ;;
