@@ -1,0 +1,229 @@
+"""Offline Bitcoin header search and layered analyzer."""
+import argparse
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
+from pathlib import Path
+from struct import pack
+from time import perf_counter
+
+UINT32 = 1 << 32
+DEMO_BITS = 0x1f01ffff
+
+
+def double_sha(data):
+    return sha256(sha256(data).digest()).digest()
+
+
+def target_from_bits(bits):
+    exponent = bits >> 24
+    coefficient = bits & 0x7fffff
+    shift = 8 * (exponent - 3)
+    target = coefficient << shift if shift >= 0 else coefficient >> -shift
+    if bits & 0x800000 or not 0 < target < 1 << 256:
+        raise ValueError("invalid proof-of-work target")
+    return target
+
+
+@dataclass(frozen=True)
+class PermanentMemory:
+    # Explicit local exclusions are policy and are independent of chain history.
+    excluded_txids: frozenset[bytes] = frozenset()
+
+    @classmethod
+    def load(cls, path):
+        if path is None:
+            return cls()
+        ids = set()
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            value = line.partition("#")[0].strip()
+            if not value:
+                continue
+            if len(value) != 64 or any(c not in "0123456789abcdefABCDEF" for c in value):
+                raise ValueError(f"{path}:{number}: expected a 64-character transaction ID")
+            ids.add(bytes.fromhex(value)[::-1])
+        return cls(frozenset(ids))
+
+
+def select_transactions(candidates, confirmed, permanent):
+    excluded = permanent.excluded_txids | confirmed
+    return tuple(dict.fromkeys(txid for txid in candidates if txid not in excluded))
+
+
+def coinbase_merkle_path(txids):
+    # Index zero is reserved for the coinbase and never enters a cached sibling.
+    level = [bytes(32), *txids]
+    path = []
+    while len(level) > 1:
+        path.append(level[1])
+        if len(level) % 2:
+            level.append(level[-1])
+        level = [bytes(32)] + [
+            double_sha(level[i] + level[i + 1]) for i in range(2, len(level), 2)
+        ]
+    return tuple(path)
+
+
+def stitch_merkle_root(coinbase_txid, path):
+    root = coinbase_txid
+    for sibling in path:
+        root = double_sha(root + sibling)
+    return root
+
+
+@dataclass(frozen=True)
+class Header:
+    version: int
+    parent: bytes
+    root: bytes
+    timestamp: int
+    bits: int
+
+    def prefix(self):
+        return pack("<I", self.version) + self.parent + self.root + pack(
+            "<II", self.timestamp, self.bits
+        )
+
+
+@dataclass(frozen=True)
+class CurrentMemory:
+    header: Header
+    target: int
+    merkle_path: tuple[bytes, ...]
+    selected_count: int
+    filtered_count: int
+
+
+def demo_coinbase_id(seed, extra_nonce):
+    # Synthetic leaf used in place of a serialized coinbase transaction.
+    return double_sha(b"demo coinbase" + pack("<II", seed, extra_nonce))
+
+
+def prepare_job(seed, permanent):
+    parent = double_sha(b"demo parent" + pack("<I", seed))
+    candidates = tuple(double_sha(b"demo transaction" + parent + bytes([i])) for i in range(6))
+    selected = select_transactions(candidates, {candidates[0]}, permanent)
+    path = coinbase_merkle_path(selected)
+    root = stitch_merkle_root(demo_coinbase_id(seed, 0), path)
+    header = Header(0x20000000, parent, root, 1_700_000_000, DEMO_BITS)
+    return CurrentMemory(header, target_from_bits(DEMO_BITS), path,
+                         len(selected), len(candidates) - len(selected))
+
+
+class HeaderStitcher:
+    def __init__(self, header):
+        prefix = header.prefix()
+        self.midstate = sha256(prefix[:64])
+        self.tail = prefix[64:]
+
+    def hash(self, nonce):
+        first = self.midstate.copy()
+        first.update(self.tail + pack("<I", nonce))
+        return sha256(first.digest()).digest()
+
+
+@dataclass
+class TemporaryMemory:
+    attempts: int = 0
+    hits: int = 0
+    best: tuple[int, int, Header] | None = None
+    stages: list[tuple[str, int, int]] = field(default_factory=list)
+
+    def record(self, digest, nonce, header, target):
+        value = int.from_bytes(digest, "little")
+        self.attempts += 1
+        self.hits += value <= target
+        if self.best is None or value < self.best[0]:
+            self.best = (value, nonce, header)
+        return value
+
+
+def analyze(job, seed, scratch):
+    original = job.header
+
+    def probe(label, incumbent, options):
+        # Nonce zero is the probe. Carry the incumbent hash forward unchanged.
+        best_value, best_header = incumbent
+        before = scratch.attempts
+        for header in options:
+            value = scratch.record(HeaderStitcher(header).hash(0), 0, header, job.target)
+            if value < best_value:
+                best_value, best_header = value, header
+        scratch.stages.append((label, scratch.attempts - before, best_value))
+        return best_value, best_header
+
+    first = scratch.record(HeaderStitcher(original).hash(0), 0, original, job.target)
+    selected = probe("version", (first, original), (
+        replace(original, version=original.version + i) for i in range(1, 4)
+    ))
+    header = selected[1]
+    selected = probe("timestamp", selected, (
+        replace(header, timestamp=header.timestamp + i) for i in range(1, 4)
+    ))
+    header = selected[1]
+    _, header = probe("Merkle root", selected, (
+        replace(header, root=stitch_merkle_root(demo_coinbase_id(seed, i), job.merkle_path))
+        for i in range(1, 4)
+    ))
+    return header
+
+
+def run(job, seed, budget, layered):
+    scratch = TemporaryMemory()
+    start = perf_counter()
+    header = analyze(job, seed, scratch) if layered else job.header
+    stitcher = HeaderStitcher(header)
+    first_nonce = int(layered)
+    for nonce in range(first_nonce, first_nonce + budget - scratch.attempts):
+        scratch.record(stitcher.hash(nonce), nonce, header, job.target)
+    return scratch, perf_counter() - start
+
+
+def verify_genesis():
+    header = Header(
+        1, bytes(32),
+        bytes.fromhex("3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a"),
+        1231006505, 0x1d00ffff,
+    )
+    nonce = 2083236893
+    expected = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+    serialized = header.prefix() + pack("<I", nonce)
+    digest = HeaderStitcher(header).hash(nonce)
+    if (len(serialized) != 80 or digest != double_sha(serialized)
+            or digest[::-1].hex() != expected
+            or int.from_bytes(digest, "little") > target_from_bits(header.bits)):
+        raise RuntimeError("Bitcoin genesis proof-of-work verification failed")
+    print(f"Bitcoin genesis proof of work verified\n{expected}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--attempts", type=int, default=100_000, help="hash budget per strategy")
+    parser.add_argument("--seed", type=int, default=0, help="synthetic job identifier")
+    parser.add_argument("--exclude-file", type=Path, help="persistent local transaction IDs to exclude")
+    parser.add_argument("--verify-genesis", action="store_true", help="verify a real Bitcoin header")
+    args = parser.parse_args()
+    if args.verify_genesis:
+        verify_genesis()
+        return
+    if not 10 <= args.attempts <= UINT32 or not 0 <= args.seed < UINT32:
+        parser.error("attempts must be between 10 and 2^32 and seed must be an unsigned 32-bit integer")
+    try:
+        permanent = PermanentMemory.load(args.exclude_file)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    job = prepare_job(args.seed, permanent)
+    print(f"Synthetic job {args.seed} | selected txids {job.selected_count} | filtered {job.filtered_count}")
+    print(f"Target {job.target:064x}")
+    for label, layered in (("Sequential", False), ("Layered", True)):
+        result, seconds = run(job, args.seed, args.attempts, layered)
+        print(f"\n{label} | {result.attempts:,} attempts | {result.hits:,} hits | "
+              f"{seconds:.3f} s | {result.attempts / seconds:,.0f} hashes/s")
+        for stage, count, value in result.stages:
+            print(f"  {stage:12} {count} additional probes | best {value:064x}")
+        value, nonce, header = result.best
+        print(f"  Lowest hash {value:064x} (nonce {nonce})")
+        print(f"  Header {(header.prefix() + pack('<I', nonce)).hex()}")
+
+
+if __name__ == "__main__":
+    main()

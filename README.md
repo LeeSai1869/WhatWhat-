@@ -1,1 +1,37 @@
 # BTC Miner
+
+An offline proof-of-work experiment for comparing a layered header search with a
+sequential nonce sweep. It uses Python 3.10+ and the standard library.
+
+```sh
+python3 miner.py --verify-genesis
+python3 miner.py --attempts 100000 --seed 0
+python3 miner.py --attempts 100000 --seed 1
+```
+
+Each strategy receives the same hash budget. The layered analyzer probes version,
+timestamp, and Merkle root in that order using nonce zero. Each stage holds the
+other fields fixed, keeps the lowest hash, and counts every new probe toward the
+budget. The final sweep starts at nonce one. Both strategies print hits, timing,
+throughput, and the lowest hash with its serialized header. Run several seeds
+to compare the strategies across jobs.
+
+## Memory and stitchers
+
+- **Permanent memory** loads an optional local policy file with one transaction
+  ID per line in normal Bitcoin display order. Supply it with
+  `--exclude-file exclusions.txt`. Blank lines and comments starting with
+  `#` are allowed. Use this list for deliberate exclusions.
+- **Current memory** holds a single job's parent, target, header, and cached
+  coinbase Merkle path. The selector excludes the job's confirmed transactions
+  before building that path. Chain-derived exclusions belong to the current job
+  because reorganizations can make transactions eligible again.
+- **Temporary memory** holds the probe summaries, counters, and lowest hash.
+  Nonces are generated as needed. The header stitcher reuses the SHA-256 state
+  for the first 64 bytes during a sweep. The Merkle stitcher reuses the cached
+  sibling hashes whenever the synthetic coinbase changes.
+
+The search uses synthetic transaction IDs, header choices, and an easy target.
+The genesis check verifies serialization, hashing and target comparison using
+a real header. The app runs locally without a node or pool connection, and
+does not build transaction bodies or submit blocks.
