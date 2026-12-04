@@ -75,3 +75,29 @@ Both paths cache each prefix's SHA-256 state. The batched path encodes each
 nonce once and shares those bytes across the prefixes. Timing includes nonce
 encoding and hashing, and reports the median of five runs for each path. The
 benchmark uses one CPU process and replays historical headers locally.
+
+## Mac launcher and Bitcoin Core regtest
+
+Double-click **BTC Miner.app** in Finder to open the Terminal menu. Keep the
+app inside the checkout so it can find the Python scripts. Python 3.10+ is
+required. The historical benchmark and genesis check run offline.
+
+The regtest menu option expects Bitcoin Core's `bitcoin-cli` on your PATH
+and a local regtest node with an empty mempool. If you have the Bitcoin Core
+command-line tools installed, start the node in one terminal:
+
+```sh
+bitcoind -regtest -server -listen=0
+```
+
+Then select option 2 in the app or run the following in the checkout:
+
+```sh
+python3 regtest.py --blocks 3
+```
+
+Use `--bitcoin-cli /path/to/bitcoin-cli` or `--datadir /path/to/data` if
+needed. The script reads Bitcoin Core's template, builds a coinbase-only
+block, hashes nonce batches until it finds a valid candidate, submits it,
+and confirms the accepted block hash at the expected height. It requires
+the node to report `regtest` before submitting any blocks.

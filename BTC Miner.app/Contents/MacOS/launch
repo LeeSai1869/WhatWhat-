@@ -1,0 +1,4 @@
+#!/bin/bash
+set -e
+contents="$(cd "$(dirname "$0")/.." && pwd)"
+exec /usr/bin/open -a Terminal "$contents/Resources/BTC Miner.command"
