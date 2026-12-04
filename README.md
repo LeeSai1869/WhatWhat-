@@ -265,3 +265,25 @@ is observed; it is an upper bound on its hashes computed after that point.
 The fresh-dispatch interval includes the RPCs used to set up the fixture.
 The worker only hashes headers in this exercise. Bitcoin Core generates the
 fixture blocks. Stop the disposable node with Control-C when done.
+
+## Replay historical mainnet difficulty
+
+Download the pinned NIP-333 raw header archive and verify its checksum. Use
+`shasum -a 256 -c` on macOS or `sha256sum -c` on Linux:
+
+```sh
+archive_dir=$(mktemp -d)
+archive_url=https://raw.githubusercontent.com/nip-333/btc-archive/2e84ae2a9cae04a4a59295e8ab40de2f798ad5d9
+curl -fsSL "$archive_url/btc.archive.bin" -o "$archive_dir/btc.archive.bin" &&
+curl -fsSL "$archive_url/btc.archive.bin.sha256" -o "$archive_dir/btc.archive.bin.sha256" &&
+(cd "$archive_dir" && shasum -a 256 -c btc.archive.bin.sha256) &&
+python3 difficulty_replay.py "$archive_dir/btc.archive.bin"
+```
+
+Run from the checkout. The replay starts at mainnet genesis, verifies
+parent links and proof of work, and recalculates each retarget from the
+previous period's first and last timestamps and previous target. It checks
+every header's nBits, summarizes its historical frequency, and checks
+[Electrum's mainnet checkpoint](https://github.com/spesmilo/electrum/blob/master/electrum/chains/mainnet/checkpoints.json)
+at height 927,359 if the archive reaches it. The archive contains headers
+only. The replay uses mainnet difficulty rules.
