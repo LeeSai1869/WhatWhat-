@@ -237,3 +237,31 @@ branches by their ordered pair of child hashes and reports hits and misses.
 Changing transaction order or alignment can reduce the cache hit rate.
 All modes use the same version and nBits and the same nonce sweep. The shared
 modes pre-encode fixed header fields before assembling each candidate prefix.
+
+## Live regtest filter exercise
+
+Use a disposable Bitcoin Core regtest node on a separate port. In one terminal,
+create a fresh data directory and start the node:
+
+```sh
+filter_data=$(mktemp -d)
+printf '%s\n' "$filter_data"
+bitcoind -regtest -server -listen=0 -rpcport=19443 -datadir="$filter_data"
+```
+
+In a second terminal, run the exercise from the checkout with the printed
+directory:
+
+```sh
+python3 filter_regtest.py --datadir /path/to/printed/directory --rpc-port 19443
+```
+
+The exercise requires height zero. It creates a disposable wallet, funds it,
+and confirms a test transaction while native hashing has an old-tip batch
+wave dispatched and more batches queued. It checks the next template for
+transaction eligibility, discards the old queue, and dispatches fresh work.
+Reported late work is the size of any old batch that completes after the tip
+is observed; it is an upper bound on its hashes computed after that point.
+The fresh-dispatch interval includes the RPCs used to set up the fixture.
+The worker only hashes headers in this exercise. Bitcoin Core generates the
+fixture blocks. Stop the disposable node with Control-C when done.

@@ -60,10 +60,12 @@ def mine_template(template, budget, batch_size, payout_script=b"\x51", first_non
     raise NoQualifyingNonce(f"No qualifying nonce in {budget:,} attempts")
 
 
-def bitcoin_cli(executable, datadir):
+def bitcoin_cli(executable, datadir, rpc_port=None):
     command = [executable, "-regtest"]
     if datadir is not None:
         command.append(f"-datadir={datadir}")
+    if rpc_port is not None:
+        command.append(f"-rpcport={rpc_port}")
 
     def call(method, *args):
         result = subprocess.run([*command, method, *args], capture_output=True, text=True, timeout=30)
