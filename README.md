@@ -305,3 +305,22 @@ If the tip changes during a job, it discards the old work and requests a fresh
 template. It reports switches and hashes performed on discarded jobs. The
 previous-nonce comparison uses one worker for both starts so the attempt
 counts are comparable.
+
+### Sustained load on a live regtest node
+
+With your regtest node running, run:
+
+```sh
+address=$(bitcoin-cli -regtest -rpcwallet=btc-miner-test getnewaddress) &&
+python3 regtest.py --engine native --workers 4 --batch-size 32768 \
+  --benchmark-seconds 30 --force-tip-every 10 --blocks 3 --payout-address "$address"
+```
+
+The first phase uses the regular miner's workers and live Bitcoin Core
+templates. It uses a zero target so easy regtest hits do not end the
+measurement early. With the forced-tip flag, Core generates fixture blocks
+to a test output during the benchmark. The report includes fresh throughput
+at the observed tip checks and an upper bound on hashes that may have run on
+a superseded job since the last successful check. Tip-switch time is measured
+from detection until the new job is prepared and checked. The second phase
+uses the real regtest target and submits three blocks paying the wallet.

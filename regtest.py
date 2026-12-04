@@ -5,10 +5,12 @@ from contextlib import ExitStack
 import ctypes
 from functools import lru_cache
 import json
+from math import isfinite
 import subprocess
 from pathlib import Path
 from struct import pack
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import perf_counter
 
 from miner import (
@@ -65,6 +67,8 @@ def tip_guard(call, parent):
             if call("getbestblockhash") != parent:
                 raise StaleJob(attempts)
             next_poll = perf_counter() + 0.2
+            return True
+        return False
 
     return check
 
@@ -185,6 +189,8 @@ def run_miner(call, args, payout_script, scan, pool, workers):
     fresh_hashes = 0
     mining_seconds = 0.0
     refresh_started = None
+    started_at = perf_counter()
+    first_acceptance = None
     while accepted < args.blocks:
         template = json.loads(call("getblocktemplate", '{"rules":["segwit"]}'))
         parent = template["previousblockhash"]
@@ -246,6 +252,8 @@ def run_miner(call, args, payout_script, scan, pool, workers):
                   flush=True)
             continue
         accepted += 1
+        if first_acceptance is None:
+            first_acceptance = perf_counter() - started_at
         fresh_hashes += attempts
         mining_seconds += seconds
         if args.compare_starts:
@@ -263,7 +271,94 @@ def run_miner(call, args, payout_script, scan, pool, workers):
     if fresh_hashes:
         print(f"Accepted-job search, including tip checks: {fresh_hashes:,} hashes "
               f"at {fresh_hashes / mining_seconds:,.0f} hashes/s")
+        print(f"First regtest block accepted in {first_acceptance:.3f} s "
+              f"(including template preparation and submission)")
     print(f"Tip switches: {switches:,} | hashes on discarded jobs: {discarded_hashes:,}")
+
+
+class BenchmarkFinished(Exception):
+    pass
+
+
+def sustained_load(call, args, payout_script, scan, pool, workers):
+    stop = Event()
+    hash_pair = lru_cache(maxsize=16_384)(double_sha)
+    forced_blocks = 0
+    if args.force_tip_every:
+        descriptor = json.loads(call("getdescriptorinfo", "raw(51)"))["descriptor"]
+
+    def advance_tip():
+        nonlocal forced_blocks
+        while not stop.wait(args.force_tip_every):
+            call("generatetodescriptor", "1", descriptor)
+            forced_blocks += 1
+
+    start = perf_counter()
+    deadline = start + args.benchmark_seconds
+    total = fresh = possibly_stale = switches = 0
+    refresh_started = None
+    refresh_times = []
+    with ThreadPoolExecutor(max_workers=1) as changes:
+        forcing = changes.submit(advance_tip) if args.force_tip_every else None
+        try:
+            while perf_counter() < deadline:
+                if forcing is not None and forcing.done():
+                    forcing.result()
+                template = json.loads(call("getblocktemplate", '{"rules":["segwit"]}'))
+                header, body, _ = prepare_template(template, payout_script, hash_pair)
+                check_tip = tip_guard(call, template["previousblockhash"])
+                verified = 0
+
+                def check(attempts, *, force=False):
+                    nonlocal verified, refresh_started
+                    expired = perf_counter() >= deadline
+                    if check_tip(attempts, force=force or expired):
+                        verified = attempts
+                        if refresh_started is not None:
+                            refresh_times.append(perf_counter() - refresh_started)
+                            refresh_started = None
+                    if expired:
+                        raise BenchmarkFinished
+
+                # The zero target lets the regular loop run without stopping on
+                # regtest's easy target. Nothing from this phase is submitted.
+                try:
+                    prepared = (header, body, 0)
+                    if scan is None:
+                        mine_prepared(prepared, UINT32, args.batch_size, check=check)
+                    else:
+                        mine_native(prepared, UINT32, args.batch_size, 0, check, scan, pool, workers)
+                except BenchmarkFinished:
+                    total += verified
+                    fresh += verified
+                    break
+                except StaleJob as stale:
+                    switches += 1
+                    total += stale.attempts
+                    fresh += verified
+                    possibly_stale += stale.attempts - verified
+                    refresh_started = perf_counter()
+                    continue
+                except NoQualifyingNonce:
+                    total += verified
+                    fresh += verified
+                    print("Sustained test finished early: exhausted the nonce space for the current prefix.")
+                    break
+                raise RuntimeError("Unexpected zero-target result in sustained load test")
+        finally:
+            elapsed = perf_counter() - start
+            stop.set()
+            if forcing is not None:
+                forcing.result()
+
+    print(f"Sustained run: {total:,} hashes in {elapsed:.2f} s "
+          f"({total / elapsed:,.0f} hashes/s)")
+    print(f"Fresh at tip checks: {fresh:,} ({fresh / elapsed:,.0f} hashes/s) | "
+          f"possibly stale between checks: {possibly_stale:,}")
+    print(f"Observed tip switches: {switches:,} | forced regtest blocks: {forced_blocks:,} | "
+          f"Merkle cache hits: {hash_pair.cache_info().hits:,}")
+    if refresh_times:
+        print(f"Slowest observed tip switch to fresh job: {max(refresh_times) * 1000:,.1f} ms")
 
 
 def main():
@@ -275,12 +370,21 @@ def main():
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--engine", choices=("auto", "native", "python"), default="auto")
     parser.add_argument("--workers", type=int, default=4, help="number of native workers")
+    parser.add_argument("--benchmark-seconds", type=float, default=0,
+                        help="measure sustained load on live regtest templates before mining")
+    parser.add_argument("--force-tip-every", type=float, default=0,
+                        help="during measurement, generate a regtest block at this interval in seconds")
     parser.add_argument("--payout-address", help="Bitcoin Core regtest address for block rewards")
     parser.add_argument("--compare-starts", action="store_true",
                         help="compare zero with the previous block's nonce on each regtest template")
     args = parser.parse_args()
     if min(args.blocks, args.batch_size, args.workers) < 1 or not 1 <= args.attempts <= UINT32:
         parser.error("blocks, batch size and workers must be positive and attempts must be between 1 and 2^32")
+    durations = (args.benchmark_seconds, args.force_tip_every)
+    if any(not isfinite(value) or value < 0 for value in durations):
+        parser.error("benchmark and tip intervals must be nonnegative finite values")
+    if args.force_tip_every and args.force_tip_every >= args.benchmark_seconds:
+        parser.error("the forced tip interval must be shorter than the sustained benchmark")
 
     call = bitcoin_cli(args.bitcoin_cli, args.datadir)
     try:
@@ -312,6 +416,8 @@ def main():
                 unit = "worker" if workers == 1 else "workers"
                 label = f"native ({workers} {unit})"
             print(f"Regtest engine: {label}", flush=True)
+            if args.benchmark_seconds:
+                sustained_load(call, args, payout_script, scan, pool, workers)
             run_miner(call, args, payout_script, scan, pool, workers)
     except FileNotFoundError:
         parser.exit(1, "Bitcoin Core bitcoin-cli not found. Install it or pass --bitcoin-cli PATH.\n")
