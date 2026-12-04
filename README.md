@@ -49,3 +49,16 @@ the rejection counts. These use zero header hash attempts. Above-target hashes
 are reported separately and count toward the hash budget. The version set and
 time bounds are synthetic job settings. Full transaction and block validation
 would require Bitcoin Core and a real chain context.
+
+## Benchmark multiple jobs
+
+```sh
+python3 miner.py --jobs 100 --attempts 100000 --seed 0
+```
+
+Each seed gives both strategies the same synthetic parent, initial header,
+and target. The table reports the first qualifying attempt for each strategy,
+counting all hashed probes. Every strategy still runs its full budget so the
+comparison uses the same cap. The summary counts paired wins and ties and
+reports the mean attempts to first hit or budget, counting a miss at the cap.
+These jobs are independent and represent different synthetic parents.

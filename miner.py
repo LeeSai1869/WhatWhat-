@@ -149,6 +149,7 @@ class HeaderStitcher:
 class TemporaryMemory:
     attempts: int = 0
     hits: int = 0
+    first_hit: int | None = None
     best: tuple[int, int, Header] | None = None
     stages: list[tuple[str, int, int]] = field(default_factory=list)
     rejected: Counter = field(default_factory=Counter)
@@ -157,6 +158,8 @@ class TemporaryMemory:
         value = int.from_bytes(digest, "little")
         self.attempts += 1
         self.hits += value <= target
+        if value <= target and self.first_hit is None:
+            self.first_hit = self.attempts
         if self.best is None or value < self.best[0]:
             self.best = (value, nonce, header)
         return value
@@ -247,10 +250,44 @@ def verify_genesis():
     print(f"Bitcoin genesis proof of work verified\n{expected}")
 
 
+def benchmark(start_seed, jobs, budget, permanent):
+    labels = ("Sequential", "Layered")
+    solved = Counter()
+    attempts_until_hit_or_cap = Counter()
+    wins = Counter()
+    print(f"{jobs:,} synthetic jobs | {budget:,} hash attempts per strategy per job")
+    print(f"{'Seed':>10}  {'Sequential':>12}  {'Layered':>12}  First to hit")
+    for seed in range(start_seed, start_seed + jobs):
+        job = prepare_job(seed, permanent)
+        first_hits = []
+        for label, layered in zip(labels, (False, True)):
+            result, _ = run(job, seed, budget, layered)
+            first_hits.append(result.first_hit)
+            solved[label] += result.first_hit is not None
+            attempts_until_hit_or_cap[label] += result.first_hit or budget
+        sequential, layered = (hit or budget + 1 for hit in first_hits)
+        if sequential == layered:
+            winner = "Neither hit" if sequential > budget else "Tie"
+        else:
+            winner = labels[int(layered < sequential)]
+        wins[winner] += 1
+        values = [f"{hit:,}" if hit is not None else "No hit" for hit in first_hits]
+        print(f"{seed:>10}  {values[0]:>12}  {values[1]:>12}  {winner}")
+
+    print("\nMean attempts to first hit or budget (misses count at the budget)")
+    for label in labels:
+        mean = attempts_until_hit_or_cap[label] / jobs
+        print(f"{label}: {solved[label]:,}/{jobs:,} jobs hit | {mean:,.1f} mean attempts")
+    print("Paired results: " + ", ".join(
+        f"{label}={wins[label]:,}" for label in (*labels, "Tie", "Neither hit")
+    ))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--attempts", type=int, default=100_000, help="hash budget per strategy")
     parser.add_argument("--seed", type=int, default=0, help="synthetic job identifier")
+    parser.add_argument("--jobs", type=int, help="benchmark this many consecutive synthetic jobs")
     parser.add_argument("--exclude-file", type=Path, help="persistent local transaction IDs to exclude")
     parser.add_argument("--verify-genesis", action="store_true", help="verify a real Bitcoin header")
     args = parser.parse_args()
@@ -259,10 +296,15 @@ def main():
         return
     if not 10 <= args.attempts <= UINT32 or not 0 <= args.seed < UINT32:
         parser.error("attempts must be between 10 and 2^32 and seed must be an unsigned 32-bit integer")
+    if args.jobs is not None and not 1 <= args.jobs <= UINT32 - args.seed:
+        parser.error("jobs must be positive and the last job seed must fit in 32 bits")
     try:
         permanent = PermanentMemory.load(args.exclude_file)
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    if args.jobs is not None:
+        benchmark(args.seed, args.jobs, args.attempts, permanent)
+        return
     job = prepare_job(args.seed, permanent)
     print(f"Synthetic job {args.seed} | selected txids {job.selected_count} | filtered {job.filtered_count}")
     print(f"Target {job.target:064x}")
@@ -276,6 +318,8 @@ def main():
             print(f"  Skipped before hashing ({result.rejected.total()}): "
                   + ", ".join(f"{reason}={count}" for reason, count in sorted(result.rejected.items())))
         print(f"  Above target after hashing: {result.attempts - result.hits:,}")
+        if result.first_hit is not None:
+            print(f"  First qualifying hash at attempt {result.first_hit:,}")
         value, nonce, header = result.best
         print(f"  Lowest hash {value:064x} (nonce {nonce})")
         print(f"  Header {(header.prefix() + pack('<I', nonce)).hex()}")
