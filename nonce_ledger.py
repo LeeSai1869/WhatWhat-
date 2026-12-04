@@ -39,6 +39,11 @@ class NonceLedger:
             (stop, prefix, stop),
         ).fetchone()[0]
 
+    def total_completed(self):
+        return self.connection.execute(
+            "SELECT coalesce(sum(stop - start), 0) FROM nonce_ranges_v1 WHERE token IS NULL"
+        ).fetchone()[0]
+
     def claim(self, prefix, limit, batch_size, workers):
         leases = []
         with self.connection:

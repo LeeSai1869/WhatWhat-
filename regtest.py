@@ -360,7 +360,7 @@ class BenchmarkFinished(Exception):
     pass
 
 
-def sustained_load(call, args, payout_script, scan, pool, workers, path_cache=None):
+def sustained_load(call, args, payout_script, scan, pool, workers, path_cache=None, ledger=None):
     stop = Event()
     hash_pair = lru_cache(maxsize=16_384)(double_sha)
     forced_blocks = 0
@@ -405,7 +405,10 @@ def sustained_load(call, args, payout_script, scan, pool, workers, path_cache=No
                         refresh_times.append(perf_counter() - refresh_started)
                         refresh_started = None
                     prepared = (header, body, 0)
-                    if scan is None:
+                    if ledger is not None:
+                        mine_checkpointed(prepared, UINT32, args.batch_size, check, scan, pool,
+                                           workers if scan is not None else 1, ledger)
+                    elif scan is None:
                         mine_prepared(prepared, UINT32, args.batch_size, check=check)
                     else:
                         mine_native(prepared, UINT32, args.batch_size, 0, check, scan, pool, workers)
@@ -442,6 +445,32 @@ def sustained_load(call, args, payout_script, scan, pool, workers, path_cache=No
         print(f"Slowest observed tip switch to fresh job: {max(refresh_times) * 1000:,.1f} ms")
     if path_cache is not None:
         print(f"Persistent Merkle paths: {path_cache.hits:,} hits, {path_cache.misses:,} misses")
+    return fresh / elapsed, total, switches
+
+
+def compare_work_log(call, args, payout_script, scan, pool, workers):
+    tip = call("getbestblockhash")
+    print("\nWithout a work log", flush=True)
+    baseline, _, switches = sustained_load(call, args, payout_script, scan, pool, workers)
+    if switches or call("getbestblockhash") != tip:
+        raise ValueError("The tip changed during the baseline; rerun on a steady regtest tip")
+    print("\nWith a temporary SQLite work log", flush=True)
+    with TemporaryDirectory(prefix="btc-work-log-bench-") as directory:
+        with closing(sqlite3.connect(Path(directory) / "work.sqlite3")) as connection:
+            ledger = NonceLedger(connection)
+            checkpointed, total, switches = sustained_load(
+                call, args, payout_script, scan, pool, workers, ledger=ledger
+            )
+            saved = ledger.total_completed()
+    if switches or call("getbestblockhash") != tip:
+        raise ValueError("The tip changed during the checkpointed run; rerun on a steady regtest tip")
+    if saved != total:
+        raise RuntimeError(f"Work log saved {saved:,} of {total:,} measured hashes")
+    if baseline <= 0 or checkpointed <= 0:
+        raise ValueError("Benchmark too short to compare throughput; use a longer duration")
+    difference = (checkpointed / baseline - 1) * 100
+    print(f"\nVerified {saved:,} completed hashes in the temporary log")
+    print(f"Throughput change with checkpointing: {difference:+.1f}%")
 
 
 def main():
@@ -457,6 +486,8 @@ def main():
                         help="measure sustained load on live regtest templates before mining")
     parser.add_argument("--benchmark-only", action="store_true",
                         help="stop after the sustained measurement")
+    parser.add_argument("--compare-work-log", action="store_true",
+                        help="compare sustained hashing with and without a temporary work log")
     parser.add_argument("--force-tip-every", type=float, default=0,
                         help="during measurement, generate a regtest block at this interval in seconds")
     parser.add_argument("--payout-address", help="Bitcoin Core regtest address for block rewards")
@@ -474,6 +505,12 @@ def main():
         parser.error("the forced tip interval must be shorter than the sustained benchmark")
     if args.benchmark_only and not args.benchmark_seconds:
         parser.error("--benchmark-only requires --benchmark-seconds")
+    if args.compare_work_log and (
+        not args.benchmark_only or args.force_tip_every or args.compare_starts
+        or args.merkle_cache is not None or args.batch_size > 32_768
+    ):
+        parser.error("--compare-work-log requires --benchmark-only, a steady tip, "
+                     "and batches of at most 32768 without other experiments")
     if args.work_log is not None and (args.compare_starts or args.benchmark_only):
         parser.error("--work-log applies only to ordinary block searches")
 
@@ -515,7 +552,9 @@ def main():
                 unit = "worker" if workers == 1 else "workers"
                 label = f"native ({workers} {unit})"
             print(f"Regtest engine: {label}", flush=True)
-            if args.benchmark_seconds:
+            if args.compare_work_log:
+                compare_work_log(call, args, payout_script, scan, pool, workers)
+            elif args.benchmark_seconds:
                 sustained_load(call, args, payout_script, scan, pool, workers, path_cache)
             if not args.benchmark_only:
                 run_miner(call, args, payout_script, scan, pool, workers, path_cache, ledger)

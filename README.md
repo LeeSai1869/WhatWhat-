@@ -418,3 +418,19 @@ reassigned after 60 seconds. The log is intended for local SQLite storage.
 A refreshed template whose parent, timestamp, or other header bytes differ
 gets a separate range history. Benchmarks keep their search work out of the
 log.
+
+### Measure work-log overhead
+
+With your regtest node running on a steady tip:
+
+```sh
+python3 regtest.py --engine native --workers 4 --batch-size 32768 \
+  --benchmark-seconds 15 --benchmark-only --compare-work-log
+```
+
+This runs two measurements of the specified duration with the same engine,
+worker count and batch size. The second saves completed work in a fresh
+temporary SQLite database and verifies its recorded count. Both runs use
+the benchmark's zero target. They do not submit blocks or touch your
+persistent work log. The reported throughput change uses hashes verified
+against the observed tip and is specific to your hardware and filesystem.
