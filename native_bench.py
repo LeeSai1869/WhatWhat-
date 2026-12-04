@@ -45,6 +45,11 @@ def build_native(directory, function="hash_range"):
         worker.argtypes = (ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p)
     elif function == "hash_packed":
         worker.argtypes = (ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p)
+    elif function == "scan_range":
+        worker.argtypes = (ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64,
+                           ctypes.c_char_p, ctypes.c_void_p)
+        worker.restype = ctypes.c_uint64
+        return worker
     else:
         worker.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32,
                            ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p)

@@ -15,8 +15,9 @@ typedef SHA256_CTX sha_context;
 #define sha_final SHA256_Final
 #endif
 
-static inline void hash_nonces(const uint8_t *prefix, uint64_t start,
-                              const uint8_t *packed, uint64_t count, uint8_t *output)
+static inline uint64_t hash_nonces(const uint8_t *prefix, uint64_t start,
+                                  const uint8_t *packed, uint64_t count, uint8_t *output,
+                                  const uint8_t *target)
 {
     sha_context midstate;
     uint8_t tail[16];
@@ -39,20 +40,36 @@ static inline void hash_nonces(const uint8_t *prefix, uint64_t start,
         sha_final(first, &context);
         sha_init(&context);
         sha_update(&context, first, sizeof(first));
-        sha_final(output + 32 * index, &context);
+        sha_final(target == NULL ? output + 32 * index : output, &context);
+        if (target != NULL) {
+            // Bitcoin compares a digest as a little-endian integer.
+            int byte = 31;
+            while (byte >= 0 && output[byte] == target[byte])
+                --byte;
+            if (byte < 0 || output[byte] < target[byte])
+                return index + 1;
+        }
     }
+    return 0;
 }
 
 /* The caller provides a 76-byte header prefix and count * 32 output bytes. */
 void hash_range(const uint8_t *prefix, uint64_t start, uint64_t count, uint8_t *output)
 {
-    hash_nonces(prefix, start, NULL, count, output);
+    hash_nonces(prefix, start, NULL, count, output, NULL);
 }
 
 /* packed points to count consecutive four-byte little-endian nonces. */
 void hash_packed(const uint8_t *prefix, const uint8_t *packed, uint64_t count, uint8_t *output)
 {
-    hash_nonces(prefix, 0, packed, count, output);
+    hash_nonces(prefix, 0, packed, count, output, NULL);
+}
+
+/* Return the one-based offset of the first qualifying digest, or zero. */
+uint64_t scan_range(const uint8_t *prefix, uint64_t start, uint64_t count,
+                    const uint8_t *target, uint8_t *digest)
+{
+    return hash_nonces(prefix, start, NULL, count, digest, target);
 }
 
 static const uint32_t round_constant[64] = {

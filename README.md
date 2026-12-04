@@ -290,3 +290,18 @@ every header's nBits, summarizes its historical frequency, and checks
 [Electrum's mainnet checkpoint](https://github.com/spesmilo/electrum/blob/master/electrum/chains/mainnet/checkpoints.json)
 at height 927,359 if the archive reaches it. The archive contains headers
 only. The replay uses mainnet difficulty rules.
+
+The regtest miner selects the native worker when it compiles successfully and
+falls back to Python otherwise. To choose explicitly:
+
+```sh
+python3 regtest.py --engine native --workers 4 --blocks 3
+python3 regtest.py --engine python --blocks 3
+```
+
+Native workers receive disjoint ranges in bounded waves. The miner checks the
+node's tip between waves at intervals and checks it again before submitting.
+If the tip changes during a job, it discards the old work and requests a fresh
+template. It reports switches and hashes performed on discarded jobs. The
+previous-nonce comparison uses one worker for both starts so the attempt
+counts are comparable.

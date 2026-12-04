@@ -1,16 +1,21 @@
 """Build, mine, and submit template blocks to a Bitcoin Core regtest node."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import ctypes
 from functools import lru_cache
 import json
 import subprocess
 from pathlib import Path
 from struct import pack
+from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from miner import (
     Header, HeaderStitcher, UINT32, coinbase_merkle_path, double_sha,
     stitch_merkle_root, target_from_bits,
 )
+from native_bench import build_native
 
 
 def compact_size(value):
@@ -44,6 +49,24 @@ def coinbase(height, reward, payout_script=b"\x51", witness_commitment=None):
 
 class NoQualifyingNonce(ValueError):
     pass
+
+
+class StaleJob(Exception):
+    def __init__(self, attempts):
+        self.attempts = attempts
+
+
+def tip_guard(call, parent):
+    next_poll = 0.0
+
+    def check(attempts, *, force=False):
+        nonlocal next_poll
+        if force or perf_counter() >= next_poll:
+            if call("getbestblockhash") != parent:
+                raise StaleJob(attempts)
+            next_poll = perf_counter() + 0.2
+
+    return check
 
 
 def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha):
@@ -83,11 +106,13 @@ def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha):
     return header, body, target
 
 
-def mine_prepared(prepared, budget, batch_size, first_nonce=0):
+def mine_prepared(prepared, budget, batch_size, first_nonce=0, check=None):
     header, body, target = prepared
     stitcher = HeaderStitcher(header)
     start = perf_counter()
     for offset in range(0, budget, batch_size):
+        if check is not None:
+            check(offset)
         batch = [
             pack("<I", (first_nonce + nonce) % UINT32)
             for nonce in range(offset, min(offset + batch_size, budget))
@@ -97,6 +122,38 @@ def mine_prepared(prepared, budget, batch_size, first_nonce=0):
             if int.from_bytes(digest, "little") <= target:
                 block = header.prefix() + encoded + body
                 return block, digest[::-1].hex(), attempt, perf_counter() - start
+    if check is not None:
+        check(budget, force=True)
+    raise NoQualifyingNonce(f"No qualifying nonce in {budget:,} attempts")
+
+
+def mine_native(prepared, budget, batch_size, first_nonce, check, scan, pool, workers):
+    header, body, target = prepared
+    prefix = header.prefix()
+    target_bytes = target.to_bytes(32, "little")
+
+    def scan_batch(offset):
+        count = min(batch_size, budget - offset)
+        digest = ctypes.create_string_buffer(32)
+        hit = scan(prefix, (first_nonce + offset) % UINT32, count, target_bytes, digest)
+        return offset, hit, hit or count, digest.raw
+
+    start = perf_counter()
+    attempts = 0
+    stride = batch_size * workers
+    for wave in range(0, budget, stride):
+        check(attempts)
+        offsets = range(wave, min(wave + stride, budget), batch_size)
+        results = list(pool.map(scan_batch, offsets))
+        attempts += sum(result[2] for result in results)
+        check(attempts)
+        for offset, hit, _, digest in results:
+            if hit:
+                encoded = pack("<I", (first_nonce + offset + hit - 1) % UINT32)
+                if double_sha(prefix + encoded) != digest or int.from_bytes(digest, "little") > target:
+                    raise RuntimeError("Native worker returned an invalid proof of work")
+                return prefix + encoded + body, digest[::-1].hex(), attempts, perf_counter() - start
+    check(attempts, force=True)
     raise NoQualifyingNonce(f"No qualifying nonce in {budget:,} attempts")
 
 
@@ -119,6 +176,96 @@ def bitcoin_cli(executable, datadir, rpc_port=None):
     return call
 
 
+def run_miner(call, args, payout_script, scan, pool, workers):
+    wins = {"Zero": 0, "Previous": 0, "Tie": 0, "Neither": 0}
+    hash_pair = lru_cache(maxsize=16_384)(double_sha)
+    accepted = 0
+    switches = 0
+    discarded_hashes = 0
+    fresh_hashes = 0
+    mining_seconds = 0.0
+    refresh_started = None
+    while accepted < args.blocks:
+        template = json.loads(call("getblocktemplate", '{"rules":["segwit"]}'))
+        parent = template["previousblockhash"]
+        check = tip_guard(call, parent)
+        before = hash_pair.cache_info().hits
+        prepared = prepare_template(template, payout_script, hash_pair)
+        if refresh_started is not None:
+            print(f"Replacement job prepared in {(perf_counter() - refresh_started) * 1000:,.1f} ms")
+            refresh_started = None
+        reused = hash_pair.cache_info().hits - before
+        completed = 0
+
+        def search(first_nonce=0):
+            def check_search(attempts, *, force=False):
+                check(completed + attempts, force=force)
+
+            if scan is None:
+                return mine_prepared(prepared, args.attempts, args.batch_size, first_nonce, check_search)
+            return mine_native(prepared, args.attempts, args.batch_size, first_nonce,
+                               check_search, scan, pool, workers)
+
+        try:
+            if args.compare_starts:
+                parent_header = json.loads(call("getblockheader", parent))
+                candidates = []
+                for first_nonce in (0, parent_header["nonce"]):
+                    try:
+                        result = search(first_nonce)
+                    except NoQualifyingNonce:
+                        result = None
+                    candidates.append(result)
+                    completed += result[2] if result else args.attempts
+                counts = [item[2] if item else args.attempts + 1 for item in candidates]
+                if counts[0] == counts[1]:
+                    winner = "Tie" if candidates[0] else "Neither"
+                else:
+                    winner = "Zero" if counts[0] < counts[1] else "Previous"
+                candidate = candidates[0] or candidates[1]
+                if candidate is None:
+                    wins[winner] += 1
+                    break
+            else:
+                candidate = search()
+            block, block_id, attempts, seconds = candidate
+            check(completed or attempts, force=True)
+            response = call("submitblock", stdin=block.hex() + "\n")
+            if response and response != "null":
+                # A competing block can arrive between the preflight and submission.
+                check(completed or attempts, force=True)
+                raise ValueError(f"Bitcoin Core rejected block {block_id}: {response}")
+            if call("getblockhash", str(template["height"])) != block_id:
+                check(completed or attempts, force=True)
+                raise ValueError(f"Block {block_id} was not confirmed at the expected height")
+        except StaleJob as stale:
+            switches += 1
+            discarded_hashes += stale.attempts
+            refresh_started = perf_counter()
+            print(f"Tip changed; discarded old job after {stale.attempts:,} hashes. Refreshing template.",
+                  flush=True)
+            continue
+        accepted += 1
+        fresh_hashes += attempts
+        mining_seconds += seconds
+        if args.compare_starts:
+            wins[winner] += 1
+            values = [str(item[2]) if item else "no hit" for item in candidates]
+            print(f"Height {template['height']} attempts: zero={values[0]}, "
+                  f"parent nonce={values[1]} ({winner})")
+        print(f"Accepted height {template['height']}: {block_id} "
+              f"({attempts:,} hashes in {seconds:.4f} s)", flush=True)
+        if template["transactions"]:
+            print(f"  Included {len(template['transactions']):,} template transactions | "
+                  f"reused {reused:,} Merkle pair hashes")
+    if args.compare_starts:
+        print("Paired regtest results: " + ", ".join(f"{key}={value}" for key, value in wins.items()))
+    if fresh_hashes:
+        print(f"Accepted-job search, including tip checks: {fresh_hashes:,} hashes "
+              f"at {fresh_hashes / mining_seconds:,.0f} hashes/s")
+    print(f"Tip switches: {switches:,} | hashes on discarded jobs: {discarded_hashes:,}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bitcoin-cli", default="bitcoin-cli", help="path to Bitcoin Core's bitcoin-cli")
@@ -126,12 +273,14 @@ def main():
     parser.add_argument("--blocks", type=int, default=3)
     parser.add_argument("--attempts", type=int, default=10_000, help="maximum hashes per block")
     parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--engine", choices=("auto", "native", "python"), default="auto")
+    parser.add_argument("--workers", type=int, default=4, help="number of native workers")
     parser.add_argument("--payout-address", help="Bitcoin Core regtest address for block rewards")
     parser.add_argument("--compare-starts", action="store_true",
                         help="compare zero with the previous block's nonce on each regtest template")
     args = parser.parse_args()
-    if args.blocks < 1 or args.batch_size < 1 or not 1 <= args.attempts <= UINT32:
-        parser.error("blocks and batch size must be positive and attempts must be between 1 and 2^32")
+    if min(args.blocks, args.batch_size, args.workers) < 1 or not 1 <= args.attempts <= UINT32:
+        parser.error("blocks, batch size and workers must be positive and attempts must be between 1 and 2^32")
 
     call = bitcoin_cli(args.bitcoin_cli, args.datadir)
     try:
@@ -144,53 +293,29 @@ def main():
                 raise ValueError("Bitcoin Core rejected the payout address for regtest")
             payout_script = bytes.fromhex(address["scriptPubKey"])
             print(f"Regtest payout address: {address['address']}", flush=True)
-        wins = {"Zero": 0, "Previous": 0, "Tie": 0, "Neither": 0}
-        hash_pair = lru_cache(maxsize=16_384)(double_sha)
-        for _ in range(args.blocks):
-            template = json.loads(call("getblocktemplate", '{"rules":["segwit"]}'))
-            before = hash_pair.cache_info().hits
-            prepared = prepare_template(template, payout_script, hash_pair)
-            reused = hash_pair.cache_info().hits - before
-            if args.compare_starts:
-                parent = json.loads(call("getblockheader", template["previousblockhash"]))
-                candidates = []
-                for first_nonce in (0, parent["nonce"]):
-                    try:
-                        candidates.append(mine_prepared(
-                            prepared, args.attempts, args.batch_size, first_nonce
-                        ))
-                    except NoQualifyingNonce:
-                        candidates.append(None)
-                counts = [item[2] if item else args.attempts + 1 for item in candidates]
-                if counts[0] == counts[1]:
-                    winner = "Tie" if candidates[0] else "Neither"
-                else:
-                    winner = "Zero" if counts[0] < counts[1] else "Previous"
-                wins[winner] += 1
-                values = [str(item[2]) if item else "no hit" for item in candidates]
-                print(f"Height {template['height']} attempts: zero={values[0]}, "
-                      f"parent nonce={values[1]} ({winner})")
-                candidate = candidates[0] or candidates[1]
-                if candidate is None:
-                    break
-            else:
-                candidate = mine_prepared(prepared, args.attempts, args.batch_size)
-            block, block_id, attempts, seconds = candidate
-            response = call("submitblock", stdin=block.hex() + "\n")
-            if response and response != "null":
-                raise ValueError(f"Bitcoin Core rejected block {block_id}: {response}")
-            if call("getblockhash", str(template["height"])) != block_id:
-                raise ValueError(f"Block {block_id} was not confirmed at the expected height")
-            print(f"Accepted height {template['height']}: {block_id} "
-                  f"({attempts:,} hashes in {seconds:.4f} s)")
-            if template["transactions"]:
-                print(f"  Included {len(template['transactions']):,} template transactions | "
-                      f"reused {reused:,} Merkle pair hashes")
-        if args.compare_starts:
-            print("Paired regtest results: " + ", ".join(f"{key}={value}" for key, value in wins.items()))
+        workers = 1 if args.compare_starts else args.workers
+        with ExitStack() as stack:
+            scan = None
+            pool = None
+            if args.engine != "python":
+                directory = stack.enter_context(TemporaryDirectory(prefix="btc-regtest-native-"))
+                try:
+                    scan = build_native(directory, "scan_range")
+                except (OSError, subprocess.CalledProcessError) as error:
+                    if args.engine == "native":
+                        raise ValueError(f"Cannot build native engine: {error}") from error
+                    print(f"Native engine unavailable; using Python ({error})")
+            if scan is not None:
+                pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
+            label = "Python"
+            if scan is not None:
+                unit = "worker" if workers == 1 else "workers"
+                label = f"native ({workers} {unit})"
+            print(f"Regtest engine: {label}", flush=True)
+            run_miner(call, args, payout_script, scan, pool, workers)
     except FileNotFoundError:
         parser.exit(1, "Bitcoin Core bitcoin-cli not found. Install it or pass --bitcoin-cli PATH.\n")
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"{error}\n")
 
 
