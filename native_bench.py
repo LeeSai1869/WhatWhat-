@@ -31,7 +31,7 @@ def select_ranges(proposals):
                 end = stop
 
 
-def build_native(directory):
+def build_native(directory, function="hash_range"):
     library_path = Path(directory) / "btc_hash.so"
     source = Path(__file__).with_name("native_hash.c")
     link = ["-dynamiclib"] if sys.platform == "darwin" else ["-shared", "-fPIC"]
@@ -39,10 +39,14 @@ def build_native(directory):
     subprocess.run(["cc", "-O3", "-Wno-deprecated-declarations", *link, str(source),
                     "-o", str(library_path), *libs], check=True)
     library = ctypes.CDLL(str(library_path))
-    hash_range = library.hash_range
-    hash_range.argtypes = (ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p)
-    hash_range.restype = None
-    return hash_range
+    worker = getattr(library, function)
+    if function == "hash_range":
+        worker.argtypes = (ctypes.c_char_p, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p)
+    else:
+        worker.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32,
+                           ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p)
+    worker.restype = None
+    return worker
 
 
 def benchmark(native_hash, attempts, batch_size, workers):

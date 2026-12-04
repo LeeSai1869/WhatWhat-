@@ -176,3 +176,21 @@ records. The planner skips these ranges only for an exact prefix match.
 Nonce zero is reserved for the layered analyzer. Supply enough remaining
 candidates for the chosen budget. The benchmark does not write a durable
 checkpoint or coordinate workers across machines.
+
+## Shared suffix and previous-nonce experiments
+
+```sh
+python3 suffix_bench.py
+python3 regtest.py --compare-starts --blocks 40
+```
+
+The suffix benchmark uses four distinct prefixes with identical suffix inputs,
+checks both schedule modes against Python, and compares them with the existing
+native worker. It uses a portable SHA-256 compression implementation to expose
+the message schedule and keeps the existing worker as the default.
+
+The live regtest comparison gives each search the same Bitcoin Core template
+and attempt cap. One starts at zero and the other starts at the parent block's
+winning nonce. It submits the zero-start candidate when available to keep the
+chain progression tied to that baseline. The test demonstrates live template
+and submission behavior at regtest difficulty.
