@@ -377,6 +377,8 @@ def main():
     parser.add_argument("--workers", type=int, default=4, help="number of native workers")
     parser.add_argument("--benchmark-seconds", type=float, default=0,
                         help="measure sustained load on live regtest templates before mining")
+    parser.add_argument("--benchmark-only", action="store_true",
+                        help="stop after the sustained measurement")
     parser.add_argument("--force-tip-every", type=float, default=0,
                         help="during measurement, generate a regtest block at this interval in seconds")
     parser.add_argument("--payout-address", help="Bitcoin Core regtest address for block rewards")
@@ -390,6 +392,8 @@ def main():
         parser.error("benchmark and tip intervals must be nonnegative finite values")
     if args.force_tip_every and args.force_tip_every >= args.benchmark_seconds:
         parser.error("the forced tip interval must be shorter than the sustained benchmark")
+    if args.benchmark_only and not args.benchmark_seconds:
+        parser.error("--benchmark-only requires --benchmark-seconds")
 
     call = bitcoin_cli(args.bitcoin_cli, args.datadir)
     try:
@@ -423,7 +427,8 @@ def main():
             print(f"Regtest engine: {label}", flush=True)
             if args.benchmark_seconds:
                 sustained_load(call, args, payout_script, scan, pool, workers)
-            run_miner(call, args, payout_script, scan, pool, workers)
+            if not args.benchmark_only:
+                run_miner(call, args, payout_script, scan, pool, workers)
     except FileNotFoundError:
         parser.exit(1, "Bitcoin Core bitcoin-cli not found. Install it or pass --bitcoin-cli PATH.\n")
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:

@@ -359,3 +359,28 @@ the root, and the accepted block and parent hashes. It does not record witness
 bytes or create a global exclusion list. A different parent gives a different
 candidate header even if a field or the body commitment matches an earlier job.
 The miner checks template transaction IDs for duplicates before Merkle work.
+
+### Tune the worker count and batch size
+
+Use a running regtest node and run the tests one at a time to avoid competing
+for CPU. This sweep measures live templates without submitting blocks or
+forcing tip changes:
+
+```sh
+for workers in 1 2 4; do
+  for batch in 8192 32768 131072; do
+    printf '\nWorkers %s, nonces per worker batch %s\n' "$workers" "$batch"
+    python3 regtest.py --engine native --workers "$workers" --batch-size "$batch" \
+      --benchmark-seconds 10 --benchmark-only || break 2
+  done
+done
+```
+
+Compare the fresh hashes per second across settings. To check responsiveness
+on a disposable node, add `--force-tip-every 3`. It generates fixture blocks
+while measuring, even in benchmark-only mode. To isolate the coinbase path
+cache without sharing anything across parents, run:
+
+```sh
+python3 prepare_bench.py --parents 1 --coinbases 128 --transactions 4095
+```
