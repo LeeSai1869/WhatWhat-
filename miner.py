@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
+from statistics import median
 from struct import pack
 from time import perf_counter
 
@@ -140,8 +141,11 @@ class HeaderStitcher:
         self.tail = prefix[64:]
 
     def hash(self, nonce):
+        return self.hash_encoded(pack("<I", nonce))
+
+    def hash_encoded(self, nonce_bytes):
         first = self.midstate.copy()
-        first.update(self.tail + pack("<I", nonce))
+        first.update(self.tail + nonce_bytes)
         return sha256(first.digest()).digest()
 
 
@@ -233,21 +237,79 @@ def run(job, seed, budget, layered):
     return scratch, perf_counter() - start
 
 
-def verify_genesis():
-    header = Header(
+def mainnet_headers():
+    genesis = Header(
         1, bytes(32),
         bytes.fromhex("3ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a"),
         1231006505, 0x1d00ffff,
     )
-    nonce = 2083236893
-    expected = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+    genesis_id = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+    block_one = Header(
+        1, bytes.fromhex(genesis_id)[::-1],
+        bytes.fromhex("0e3e2357e806b6cdb1f70b54c3a3a17b6714ee1f0e68bebb44a74b1efd512098")[::-1],
+        1231469665, 0x1d00ffff,
+    )
+    return (
+        (genesis, 2083236893, genesis_id),
+        (block_one, 2573394689, "00000000839a8e6886ab5951d76f411475428afc90947ee320161bbf18eb6048"),
+    )
+
+
+def verify_mainnet_header(header, nonce, expected):
     serialized = header.prefix() + pack("<I", nonce)
     digest = HeaderStitcher(header).hash(nonce)
     if (len(serialized) != 80 or digest != double_sha(serialized)
             or digest[::-1].hex() != expected
             or int.from_bytes(digest, "little") > target_from_bits(header.bits)):
-        raise RuntimeError("Bitcoin genesis proof-of-work verification failed")
+        raise RuntimeError(f"Bitcoin header verification failed for {expected}")
+
+
+def verify_genesis():
+    header, nonce, expected = mainnet_headers()[0]
+    verify_mainnet_header(header, nonce, expected)
     print(f"Bitcoin genesis proof of work verified\n{expected}")
+
+
+def benchmark_mainnet_batch(attempts, batch_size):
+    fixtures = mainnet_headers()
+    stitchers = []
+    for height, (header, nonce, expected) in enumerate(fixtures):
+        verify_mainnet_header(header, nonce, expected)
+        stitcher = HeaderStitcher(header)
+        for probe in range(32):
+            encoded = pack("<I", probe)
+            expected_digest = double_sha(header.prefix() + encoded)
+            if stitcher.hash_encoded(encoded) != expected_digest:
+                raise RuntimeError(f"Batched digest mismatch at height {height}, nonce {probe}")
+        stitchers.append(stitcher)
+        print(f"Verified mainnet block {height}: {expected}")
+
+    def direct():
+        for stitcher in stitchers:
+            for nonce in range(attempts):
+                stitcher.hash_encoded(pack("<I", nonce))
+
+    def batched():
+        for start in range(0, attempts, batch_size):
+            batch = [pack("<I", nonce) for nonce in range(start, min(start + batch_size, attempts))]
+            for stitcher in stitchers:
+                for encoded in batch:
+                    stitcher.hash_encoded(encoded)
+
+    timings = {direct: [], batched: []}
+    for order in ((direct, batched), (batched, direct), (direct, batched),
+                  (batched, direct), (direct, batched)):
+        for strategy in order:
+            start = perf_counter()
+            strategy()
+            timings[strategy].append(perf_counter() - start)
+
+    work = len(stitchers) * attempts
+    direct_time, batch_time = (median(timings[strategy]) for strategy in (direct, batched))
+    print(f"\n{work:,} header hashes per run | batch size {batch_size:,} | median of 5 runs")
+    print(f"Independent encoding: {work / direct_time:,.0f} hashes/s")
+    print(f"Shared nonce batches: {work / batch_time:,.0f} hashes/s")
+    print(f"Batch throughput ratio: {direct_time / batch_time:.3f}x")
 
 
 def benchmark(start_seed, jobs, budget, permanent):
@@ -290,12 +352,19 @@ def main():
     parser.add_argument("--jobs", type=int, help="benchmark this many consecutive synthetic jobs")
     parser.add_argument("--exclude-file", type=Path, help="persistent local transaction IDs to exclude")
     parser.add_argument("--verify-genesis", action="store_true", help="verify a real Bitcoin header")
+    parser.add_argument("--mainnet-batch", action="store_true", help="benchmark nonce batches on historical mainnet headers")
+    parser.add_argument("--batch-size", type=int, default=4096, help="nonces per shared batch")
     args = parser.parse_args()
     if args.verify_genesis:
         verify_genesis()
         return
     if not 10 <= args.attempts <= UINT32 or not 0 <= args.seed < UINT32:
         parser.error("attempts must be between 10 and 2^32 and seed must be an unsigned 32-bit integer")
+    if args.mainnet_batch:
+        if args.batch_size < 1:
+            parser.error("batch size must be positive")
+        benchmark_mainnet_batch(args.attempts, args.batch_size)
+        return
     if args.jobs is not None and not 1 <= args.jobs <= UINT32 - args.seed:
         parser.error("jobs must be positive and the last job seed must fit in 32 bits")
     try:

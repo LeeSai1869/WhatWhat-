@@ -62,3 +62,16 @@ counting all hashed probes. Every strategy still runs its full budget so the
 comparison uses the same cap. The summary counts paired wins and ties and
 reports the mean attempts to first hit or budget, counting a miss at the cap.
 These jobs are independent and represent different synthetic parents.
+
+## Shared nonce batches on historical mainnet headers
+
+```sh
+python3 miner.py --mainnet-batch --attempts 1000000 --batch-size 4096
+```
+
+This verifies the published hashes and proof of work for mainnet blocks 0 and
+1, then benchmarks the same nonce range on both historical header prefixes.
+Both paths cache each prefix's SHA-256 state. The batched path encodes each
+nonce once and shares those bytes across the prefixes. Timing includes nonce
+encoding and hashing, and reports the median of five runs for each path. The
+benchmark uses one CPU process and replays historical headers locally.
