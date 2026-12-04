@@ -83,7 +83,7 @@ app inside the checkout so it can find the Python scripts. Python 3.10+ is
 required. The historical benchmark and genesis check run offline.
 
 The regtest menu option expects Bitcoin Core's `bitcoin-cli` on your PATH
-and a local regtest node with an empty mempool. If you have the Bitcoin Core
+and a local regtest node. If you have the Bitcoin Core
 command-line tools installed, start the node in one terminal:
 
 ```sh
@@ -110,8 +110,11 @@ wallet rewards appear under `mine.immature` before they mature. Leaving the
 launcher prompt blank uses the default test output.
 
 Use `--bitcoin-cli /path/to/bitcoin-cli` or `--datadir /path/to/data` if
-needed. The script reads Bitcoin Core's template, builds a coinbase-only
-block, hashes nonce batches until it finds a valid candidate, submits it,
+needed. The script reads Bitcoin Core's current template and keeps its
+transaction order and fees. It builds the header Merkle root from transaction
+IDs, verifies the template's SegWit commitment using witness transaction IDs,
+and reuses matching Merkle pairs in a bounded cache. It hashes nonce batches
+until it finds a valid candidate, submits it,
 and confirms the accepted block hash at the expected height. It requires
 the node to report `regtest` before submitting any blocks.
 

@@ -8,23 +8,13 @@ import subprocess
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
-from miner import Header, UINT32, coinbase_merkle_path, double_sha, stitch_merkle_root
+from miner import UINT32
 from native_bench import build_native, select_ranges
-from regtest import bitcoin_cli, coinbase
+from regtest import bitcoin_cli, prepare_template
 
 
 def read_template(call):
     return json.loads(call("getblocktemplate", '{"rules":["segwit"]}'))
-
-
-def make_header(template):
-    txids = [bytes.fromhex(tx["txid"])[::-1] for tx in template["transactions"]]
-    coinbase_id = double_sha(coinbase(template["height"], template["coinbasevalue"]))
-    root = stitch_merkle_root(coinbase_id, coinbase_merkle_path(txids))
-    return Header(
-        template["version"] % UINT32, bytes.fromhex(template["previousblockhash"])[::-1],
-        root, template["curtime"], int(template["bits"], 16),
-    )
 
 
 def plan(header, size, workers):
@@ -57,7 +47,7 @@ def exercise(call, native, workers, batch_size):
     old_ids = {tx["txid"] for tx in old_template["transactions"]}
     if confirmed_later not in old_ids:
         raise RuntimeError("The pending test transaction did not appear in the old template")
-    old_header = make_header(old_template)
+    old_header, _, _ = prepare_template(old_template)
     batches, skipped = plan(old_header, batch_size, workers)
 
     def hash_batch(batch):
@@ -87,7 +77,7 @@ def exercise(call, native, workers, batch_size):
         if (template["previousblockhash"] != new_tip or confirmed_later not in filtered
                 or still_pending not in eligible):
             raise RuntimeError("The new template did not demonstrate the expected eligibility change")
-        new_header = make_header(template)
+        new_header, _, _ = prepare_template(template)
         new_batches, new_skipped = plan(new_header, batch_size, workers)
         if new_header.prefix() == old_header.prefix():
             raise RuntimeError("The new tip must use a fresh header prefix")

@@ -1,15 +1,29 @@
-"""Build, mine, and submit coinbase-only blocks to a Bitcoin Core regtest node."""
+"""Build, mine, and submit template blocks to a Bitcoin Core regtest node."""
 import argparse
+from functools import lru_cache
 import json
 import subprocess
 from pathlib import Path
 from struct import pack
 from time import perf_counter
 
-from miner import Header, HeaderStitcher, UINT32, double_sha, target_from_bits
+from miner import (
+    Header, HeaderStitcher, UINT32, coinbase_merkle_path, double_sha,
+    stitch_merkle_root, target_from_bits,
+)
 
 
-def coinbase(height, reward, payout_script=b"\x51"):
+def compact_size(value):
+    if value < 253:
+        return bytes([value])
+    if value < 1 << 16:
+        return b"\xfd" + pack("<H", value)
+    if value < UINT32:
+        return b"\xfe" + pack("<I", value)
+    return b"\xff" + pack("<Q", value)
+
+
+def coinbase(height, reward, payout_script=b"\x51", witness_commitment=None):
     if 1 <= height <= 16:
         height_script = bytes([0x50 + height])
     else:
@@ -18,10 +32,13 @@ def coinbase(height, reward, payout_script=b"\x51"):
     script_sig = height_script + b"\x00"
 
     # OP_TRUE is the default for tests that do not use a wallet.
+    outputs = pack("<Q", reward) + compact_size(len(payout_script)) + payout_script
+    if witness_commitment is not None:
+        outputs += bytes(8) + compact_size(len(witness_commitment)) + witness_commitment
     return (
         pack("<I", 1) + b"\x01" + bytes(32) + b"\xff" * 4
         + bytes([len(script_sig)]) + script_sig + b"\xff" * 4
-        + b"\x01" + pack("<Q", reward) + bytes([len(payout_script)]) + payout_script + bytes(4)
+        + compact_size(1 + (witness_commitment is not None)) + outputs + bytes(4)
     )
 
 
@@ -29,22 +46,45 @@ class NoQualifyingNonce(ValueError):
     pass
 
 
-def mine_template(template, budget, batch_size, payout_script=b"\x51", first_nonce=0):
-    # This transaction writer builds a coinbase-only block. Leave the template's
-    # fee accounting and witness commitments to a future transaction writer.
-    if template["transactions"]:
-        raise ValueError("Use a regtest node with an empty mempool for this coinbase-only test")
-    tx = coinbase(template["height"], template["coinbasevalue"], payout_script)
+def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha):
+    transactions = template["transactions"]
+    txids = [bytes.fromhex(tx["txid"])[::-1] for tx in transactions]
+    wtxids = [bytes.fromhex(tx["hash"])[::-1] for tx in transactions]
+    reserved = bytes(32)
+    commitment = None
+    if transactions and "default_witness_commitment" in template:
+        witness_path = coinbase_merkle_path(wtxids, hash_pair)
+        witness_root = stitch_merkle_root(bytes(32), witness_path)
+        commitment = bytes.fromhex("6a24aa21a9ed") + double_sha(witness_root + reserved)
+        if commitment != bytes.fromhex(template["default_witness_commitment"]):
+            raise ValueError("Witness commitment disagrees with Bitcoin Core's template")
+    elif txids != wtxids:
+        raise ValueError("Template includes witness transactions without a witness commitment")
+
+    tx = coinbase(template["height"], template["coinbasevalue"], payout_script, commitment)
+    path = coinbase_merkle_path(txids, hash_pair)
+    root = stitch_merkle_root(double_sha(tx), path)
+    if commitment is not None:
+        # The coinbase txid above excludes the witness marker, flag, and stack.
+        tx = tx[:4] + b"\x00\x01" + tx[4:-4] + b"\x01\x20" + reserved + tx[-4:]
+    body = compact_size(1 + len(transactions)) + tx + b"".join(
+        bytes.fromhex(transaction["data"]) for transaction in transactions
+    )
     header = Header(
         template["version"] % UINT32,
         bytes.fromhex(template["previousblockhash"])[::-1],
-        double_sha(tx),
+        root,
         template["curtime"],
         int(template["bits"], 16),
     )
     target = target_from_bits(header.bits)
     if target != int(template["target"], 16):
         raise ValueError("Node template target differs from nBits")
+    return header, body, target
+
+
+def mine_prepared(prepared, budget, batch_size, first_nonce=0):
+    header, body, target = prepared
     stitcher = HeaderStitcher(header)
     start = perf_counter()
     for offset in range(0, budget, batch_size):
@@ -55,7 +95,7 @@ def mine_template(template, budget, batch_size, payout_script=b"\x51", first_non
         for attempt, encoded in enumerate(batch, offset + 1):
             digest = stitcher.hash_encoded(encoded)
             if int.from_bytes(digest, "little") <= target:
-                block = header.prefix() + encoded + b"\x01" + tx
+                block = header.prefix() + encoded + body
                 return block, digest[::-1].hex(), attempt, perf_counter() - start
     raise NoQualifyingNonce(f"No qualifying nonce in {budget:,} attempts")
 
@@ -67,8 +107,11 @@ def bitcoin_cli(executable, datadir, rpc_port=None):
     if rpc_port is not None:
         command.append(f"-rpcport={rpc_port}")
 
-    def call(method, *args):
-        result = subprocess.run([*command, method, *args], capture_output=True, text=True, timeout=30)
+    def call(method, *args, stdin=None):
+        invocation = [*command, method, *args]
+        if stdin is not None:
+            invocation = [*command, "-stdin", method, *args]
+        result = subprocess.run(invocation, input=stdin, capture_output=True, text=True, timeout=30)
         if result.returncode:
             raise ValueError(result.stderr.strip() or f"{method} failed")
         return result.stdout.strip()
@@ -102,15 +145,19 @@ def main():
             payout_script = bytes.fromhex(address["scriptPubKey"])
             print(f"Regtest payout address: {address['address']}", flush=True)
         wins = {"Zero": 0, "Previous": 0, "Tie": 0, "Neither": 0}
+        hash_pair = lru_cache(maxsize=16_384)(double_sha)
         for _ in range(args.blocks):
             template = json.loads(call("getblocktemplate", '{"rules":["segwit"]}'))
+            before = hash_pair.cache_info().hits
+            prepared = prepare_template(template, payout_script, hash_pair)
+            reused = hash_pair.cache_info().hits - before
             if args.compare_starts:
                 parent = json.loads(call("getblockheader", template["previousblockhash"]))
                 candidates = []
                 for first_nonce in (0, parent["nonce"]):
                     try:
-                        candidates.append(mine_template(
-                            template, args.attempts, args.batch_size, payout_script, first_nonce
+                        candidates.append(mine_prepared(
+                            prepared, args.attempts, args.batch_size, first_nonce
                         ))
                     except NoQualifyingNonce:
                         candidates.append(None)
@@ -127,15 +174,18 @@ def main():
                 if candidate is None:
                     break
             else:
-                candidate = mine_template(template, args.attempts, args.batch_size, payout_script)
+                candidate = mine_prepared(prepared, args.attempts, args.batch_size)
             block, block_id, attempts, seconds = candidate
-            response = call("submitblock", block.hex())
+            response = call("submitblock", stdin=block.hex() + "\n")
             if response and response != "null":
                 raise ValueError(f"Bitcoin Core rejected block {block_id}: {response}")
             if call("getblockhash", str(template["height"])) != block_id:
                 raise ValueError(f"Block {block_id} was not confirmed at the expected height")
             print(f"Accepted height {template['height']}: {block_id} "
                   f"({attempts:,} hashes in {seconds:.4f} s)")
+            if template["transactions"]:
+                print(f"  Included {len(template['transactions']):,} template transactions | "
+                      f"reused {reused:,} Merkle pair hashes")
         if args.compare_starts:
             print("Paired regtest results: " + ", ".join(f"{key}={value}" for key, value in wins.items()))
     except FileNotFoundError:
