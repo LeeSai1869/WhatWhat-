@@ -1,10 +1,11 @@
 """Build, mine, and submit template blocks to a Bitcoin Core regtest node."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import ctypes
 from functools import lru_cache
 import json
+import sqlite3
 from math import isfinite
 import subprocess
 from pathlib import Path
@@ -13,6 +14,7 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from time import perf_counter
 
+from merkle_cache import MerklePathCache
 from miner import (
     Header, HeaderStitcher, UINT32, coinbase_merkle_path, double_sha,
     stitch_merkle_root, target_from_bits,
@@ -73,7 +75,7 @@ def tip_guard(call, parent):
     return check
 
 
-def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha):
+def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha, path_cache=None):
     timestamp = template["curtime"]
     if not 0 <= timestamp < UINT32 or timestamp < template.get("mintime", 0):
         raise ValueError("Node template time is outside the allowed timestamp range")
@@ -82,10 +84,16 @@ def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha):
     wtxids = [bytes.fromhex(tx["hash"])[::-1] for tx in transactions]
     if len(set(txids)) != len(txids):
         raise ValueError("Bitcoin Core template contains duplicate transaction IDs")
+
+    def find_path(ids):
+        if path_cache is not None:
+            return path_cache.path(ids, hash_pair)
+        return coinbase_merkle_path(ids, hash_pair)
+
     reserved = bytes(32)
     commitment = None
     if transactions and "default_witness_commitment" in template:
-        witness_path = coinbase_merkle_path(wtxids, hash_pair)
+        witness_path = find_path(wtxids)
         witness_root = stitch_merkle_root(bytes(32), witness_path)
         commitment = bytes.fromhex("6a24aa21a9ed") + double_sha(witness_root + reserved)
         if commitment != bytes.fromhex(template["default_witness_commitment"]):
@@ -94,7 +102,7 @@ def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha):
         raise ValueError("Template includes witness transactions without a witness commitment")
 
     tx = coinbase(template["height"], template["coinbasevalue"], payout_script, commitment)
-    path = coinbase_merkle_path(txids, hash_pair)
+    path = find_path(txids)
     root = stitch_merkle_root(double_sha(tx), path)
     if commitment is not None:
         # The coinbase txid above excludes the witness marker, flag, and stack.
@@ -185,7 +193,7 @@ def bitcoin_cli(executable, datadir, rpc_port=None):
     return call
 
 
-def run_miner(call, args, payout_script, scan, pool, workers):
+def run_miner(call, args, payout_script, scan, pool, workers, path_cache=None):
     wins = {"Zero": 0, "Previous": 0, "Tie": 0, "Neither": 0}
     hash_pair = lru_cache(maxsize=16_384)(double_sha)
     accepted = 0
@@ -201,7 +209,7 @@ def run_miner(call, args, payout_script, scan, pool, workers):
         parent = template["previousblockhash"]
         check = tip_guard(call, parent)
         before = hash_pair.cache_info().hits
-        prepared = prepare_template(template, payout_script, hash_pair)
+        prepared = prepare_template(template, payout_script, hash_pair, path_cache)
         if refresh_started is not None:
             print(f"Replacement job prepared in {(perf_counter() - refresh_started) * 1000:,.1f} ms")
             refresh_started = None
@@ -279,13 +287,15 @@ def run_miner(call, args, payout_script, scan, pool, workers):
         print(f"First regtest block accepted in {first_acceptance:.3f} s "
               f"(including template preparation and submission)")
     print(f"Tip switches: {switches:,} | hashes on discarded jobs: {discarded_hashes:,}")
+    if path_cache is not None:
+        print(f"Persistent Merkle paths: {path_cache.hits:,} hits, {path_cache.misses:,} misses")
 
 
 class BenchmarkFinished(Exception):
     pass
 
 
-def sustained_load(call, args, payout_script, scan, pool, workers):
+def sustained_load(call, args, payout_script, scan, pool, workers, path_cache=None):
     stop = Event()
     hash_pair = lru_cache(maxsize=16_384)(double_sha)
     forced_blocks = 0
@@ -310,7 +320,7 @@ def sustained_load(call, args, payout_script, scan, pool, workers):
                 if forcing is not None and forcing.done():
                     forcing.result()
                 template = json.loads(call("getblocktemplate", '{"rules":["segwit"]}'))
-                header, body, _ = prepare_template(template, payout_script, hash_pair)
+                header, body, _ = prepare_template(template, payout_script, hash_pair, path_cache)
                 check_tip = tip_guard(call, template["previousblockhash"])
                 verified = 0
 
@@ -364,6 +374,8 @@ def sustained_load(call, args, payout_script, scan, pool, workers):
           f"Merkle cache hits: {hash_pair.cache_info().hits:,}")
     if refresh_times:
         print(f"Slowest observed tip switch to fresh job: {max(refresh_times) * 1000:,.1f} ms")
+    if path_cache is not None:
+        print(f"Persistent Merkle paths: {path_cache.hits:,} hits, {path_cache.misses:,} misses")
 
 
 def main():
@@ -382,6 +394,7 @@ def main():
     parser.add_argument("--force-tip-every", type=float, default=0,
                         help="during measurement, generate a regtest block at this interval in seconds")
     parser.add_argument("--payout-address", help="Bitcoin Core regtest address for block rewards")
+    parser.add_argument("--merkle-cache", type=Path, help="local SQLite file for reusable Merkle paths")
     parser.add_argument("--compare-starts", action="store_true",
                         help="compare zero with the previous block's nonce on each regtest template")
     args = parser.parse_args()
@@ -408,6 +421,10 @@ def main():
             print(f"Regtest payout address: {address['address']}", flush=True)
         workers = 1 if args.compare_starts else args.workers
         with ExitStack() as stack:
+            path_cache = None
+            if args.merkle_cache is not None:
+                connection = stack.enter_context(closing(sqlite3.connect(args.merkle_cache)))
+                path_cache = MerklePathCache(connection)
             scan = None
             pool = None
             if args.engine != "python":
@@ -426,12 +443,12 @@ def main():
                 label = f"native ({workers} {unit})"
             print(f"Regtest engine: {label}", flush=True)
             if args.benchmark_seconds:
-                sustained_load(call, args, payout_script, scan, pool, workers)
+                sustained_load(call, args, payout_script, scan, pool, workers, path_cache)
             if not args.benchmark_only:
-                run_miner(call, args, payout_script, scan, pool, workers)
+                run_miner(call, args, payout_script, scan, pool, workers, path_cache)
     except FileNotFoundError:
         parser.exit(1, "Bitcoin Core bitcoin-cli not found. Install it or pass --bitcoin-cli PATH.\n")
-    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"{error}\n")
 
 

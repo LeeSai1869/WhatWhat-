@@ -384,3 +384,16 @@ cache without sharing anything across parents, run:
 ```sh
 python3 prepare_bench.py --parents 1 --coinbases 128 --transactions 4095
 ```
+
+## Persist prepared Merkle paths
+
+```sh
+python3 merkle_cache_bench.py
+python3 regtest.py --merkle-cache "$HOME/btc-miner-merkle.sqlite3" --blocks 3
+```
+
+The optional local cache keys each path by the ordered non-coinbase IDs and
+keeps the latest 512 inserted paths. The same path can be reused after a
+restart and for different coinbases. Witness paths use the ordered witness
+IDs. The miner still uses the current Bitcoin Core template for eligibility.
+A cache entry with a damaged checksum is rebuilt from the template.
