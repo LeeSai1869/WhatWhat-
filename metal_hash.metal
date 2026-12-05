@@ -4,11 +4,15 @@
 using namespace metal;
 #define SHA_CONSTANT constant
 #define SHA_THREAD thread
+#define SHA_DEVICE device
+#define SHA_INPUT constant
 #else
 #include <cstdint>
 using uint = std::uint32_t;
 #define SHA_CONSTANT static constexpr
 #define SHA_THREAD
+#define SHA_DEVICE
+#define SHA_INPUT
 #endif
 
 SHA_CONSTANT uint round_constant[64] = {
@@ -91,6 +95,17 @@ static void digest_nonce(const SHA_THREAD uint job[11], uint nonce, SHA_THREAD u
     compress(digest, words);
 }
 
+static void digest_stitched(const SHA_INPUT uint *midstate, const SHA_DEVICE uint *header,
+                            SHA_THREAD uint digest[8])
+{
+    uint job[11];
+    for (uint i = 0; i < 8; ++i)
+        job[i] = midstate[i];
+    for (uint i = 0; i < 3; ++i)
+        job[8 + i] = swap_bytes(header[16 + i]);
+    digest_nonce(job, header[19], digest);
+}
+
 static bool meets_target(const SHA_THREAD uint digest[8], const SHA_THREAD uint target[8])
 {
     for (int i = 7; i >= 0; --i) {
@@ -129,6 +144,22 @@ kernel void scan_nonces(device atomic_uint *first_hit [[buffer(0)]],
     for (uint i = 0; i < 8; ++i)
         target[i] = params[13 + i];
     digest_nonce(job, params[11] + index, digest);
+    if (meets_target(digest, target))
+        atomic_fetch_min_explicit(first_hit, index, memory_order_relaxed);
+}
+// Each record is a complete 80-byte header. The first 64 bytes share the
+// same midstate throughout this batch, just as in scan_nonces.
+kernel void scan_stitched_headers(device atomic_uint *first_hit [[buffer(0)]],
+                                  constant uint *params [[buffer(1)]],
+                                  device const uint *headers [[buffer(2)]],
+                                  uint index [[thread_position_in_grid]])
+{
+    if (index >= params[12])
+        return;
+    uint digest[8], target[8];
+    for (uint i = 0; i < 8; ++i)
+        target[i] = params[13 + i];
+    digest_stitched(params, headers + index * 20, digest);
     if (meets_target(digest, target))
         atomic_fetch_min_explicit(first_hit, index, memory_order_relaxed);
 }

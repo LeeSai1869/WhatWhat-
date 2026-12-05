@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parent
 
 
 class MetalWorker:
-    def __init__(self, process, midstate, batch_size):
+    def __init__(self, process, midstate, batch_size, stitched=False):
+        self.stitched = stitched
         self.process = process
         self.midstate = midstate
         self.batch_size = batch_size
@@ -34,6 +35,8 @@ class MetalWorker:
             self.words = job_words(prefix, self.midstate)
             self.prefix = prefix
         params = self.words + [first_nonce, count, *unpack("<8I", target)]
+        if self.stitched:
+            params.extend(unpack("<19I", prefix))
         self.process.stdin.write(json.dumps({"params": params}) + "\n")
         self.process.stdin.flush()
         hit = self.read_response()["hit"]
@@ -59,7 +62,7 @@ class MetalWorker:
 
 
 @contextmanager
-def open_metal_worker(batch_size):
+def open_metal_worker(batch_size, stitched=False):
     if sys.platform != "darwin":
         raise ValueError("The Metal engines require macOS and a Metal-capable GPU")
     with TemporaryDirectory(prefix="btc-metal-miner-") as name:
@@ -69,11 +72,11 @@ def open_metal_worker(batch_size):
         subprocess.run(["xcrun", "swiftc", "-O", str(ROOT / "metal_miner.swift"),
                         "-o", str(executable)], check=True)
         process = subprocess.Popen(
-            [str(executable), str(ROOT / "metal_hash.metal")],
+            [str(executable), str(ROOT / "metal_hash.metal"), *(["--stitched"] if stitched else [])],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
         try:
-            worker = MetalWorker(process, midstate, batch_size)
+            worker = MetalWorker(process, midstate, batch_size, stitched)
             worker.verify()
             yield worker
         finally:

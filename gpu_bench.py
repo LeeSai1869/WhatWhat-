@@ -32,6 +32,10 @@ extern "C" void host_digest(const uint job[11], uint nonce, uint digest[8])
 {
     digest_nonce(job, nonce, digest);
 }
+extern "C" void host_digest_stitched(const uint job[11], const uint header[20], uint digest[8])
+{
+    digest_stitched(job, header, digest);
+}
 extern "C" bool host_meets_target(const uint digest[8], const uint target[8])
 {
     return meets_target(digest, target);
@@ -45,6 +49,9 @@ extern "C" bool host_meets_target(const uint digest[8], const uint target[8])
     words_type = ctypes.c_uint32
     digest_nonce.argtypes = (ctypes.POINTER(words_type), words_type, ctypes.POINTER(words_type))
     digest_nonce.restype = None
+    digest_stitched = library.host_digest_stitched
+    digest_stitched.argtypes = (ctypes.POINTER(words_type),) * 3
+    digest_stitched.restype = None
     allowed = library.host_meets_target
     allowed.argtypes = (ctypes.POINTER(words_type), ctypes.POINTER(words_type))
     allowed.restype = ctypes.c_bool
@@ -56,7 +63,11 @@ extern "C" bool host_meets_target(const uint digest[8], const uint target[8])
         for nonce in (*range(128), historical_nonce, UINT32 - 1):
             digest_nonce(job, nonce, result)
             actual = pack(">8I", *result)
-            if actual != double_sha(prefix + pack("<I", nonce)):
+            encoded = prefix + pack("<I", nonce)
+            digest_stitched(job, (words_type * 20)(*unpack("<20I", encoded)), result)
+            if actual != pack(">8I", *result):
+                raise RuntimeError(f"Portable stitched header disagrees at nonce {nonce}")
+            if actual != double_sha(encoded):
                 raise RuntimeError(f"Portable Metal arithmetic disagrees with Python at nonce {nonce}")
             if nonce == historical_nonce and actual[::-1].hex() != expected:
                 raise RuntimeError("Historical block ID mismatch")
@@ -66,7 +77,7 @@ extern "C" bool host_meets_target(const uint digest[8], const uint target[8])
                 if allowed(result, target) != (value <= limit):
                     raise RuntimeError("Portable Metal target comparison disagrees with Python")
             checks += 1
-    print(f"Verified portable Metal digests and target comparisons against Python on {checks:,} headers")
+    print(f"Verified portable Metal and stitched-header digests and target comparisons against Python on {checks:,} headers")
 
 
 def compare(args, directory, fixtures, midstate):

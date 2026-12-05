@@ -570,3 +570,19 @@ complete range using a wall power meter. To estimate the incremental energy,
 subtract idle watts from average run watts, multiply by run seconds, and
 divide by 3,600 for watt-hours. For sustained use, repeat the sweep after
 the Mac has warmed up.
+
+### Compare CPU stitching with GPU stitching
+
+On a Mac with Metal, run both engines over the same historical header:
+
+```sh
+for engine in metal metal-stitched metal-stitched metal; do
+  python3 solo_sweep.py --engine "$engine" || break
+done
+```
+
+Both modes reuse the same SHA-256 midstate and sweep the same nonce range.
+The stitched mode writes complete 80-byte headers into a reusable shared
+buffer before each dispatch. The scan timer includes this preparation.
+Compare the reported throughput and check that the qualifying nonces agree.
+Reversing order on the second pair helps expose warm-up effects.
