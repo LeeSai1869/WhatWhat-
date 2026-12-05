@@ -509,3 +509,23 @@ throughput and switch timing. Remove `--report-odds` for benchmark-only runs.
 `--gpu-batch-size` controls the size of a GPU dispatch, independently of the
 CPU batch size. Compact checkpoints are supported; the multi-process range
 lease mode applies to CPU searches.
+
+## Compare ranked versions and timestamps
+
+```sh
+python3 version_bench.py --jobs 400 --show-rows
+```
+
+Two versions each have three timestamp choices. The test shares one probe
+phase, then sweeps fresh nonce ranges in fixed order or probe-ranked order,
+finishing the three choices under each version before moving on. It reports
+attempts to the first qualifying result, elapsed time, and a coverage row
+for each prefix in the first job. A capped miss counts at the cap.
+
+Add `--regtest --jobs 24` to use live Bitcoin Core regtest templates and
+submit an accepted block per job. This creates local test blocks paying the
+default test output. The default experiment target is harder than regtest
+consensus so both strategies have room to run. If neither finds a qualifying
+result within the experiment budget, a consensus-target block advances the
+test chain. Use `--target-bits 0` to use the actual regtest target, where the
+common probes will usually find a winner before version ranking begins.
