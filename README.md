@@ -548,3 +548,25 @@ starting at one. Both arms are charged for the same probes. Probe hits are
 reported separately so the fresh hit rate measures whether the selection
 predicts results on unseen nonces. This uses an experimental target and
 synthetic templates.
+
+## Solo proof-of-work replay
+
+```sh
+for engine in metal cpu hybrid; do
+  python3 solo_sweep.py --engine "$engine" || break
+done
+```
+
+Each engine scans all 4,294,967,296 nonce values against the same fixed
+Bitcoin genesis header and its historical network target. The benchmark
+checks each returned hash on the CPU and requires the published nonce when it
+lies in the scanned range. It runs offline. Add `--height 1` for a second
+historical header, or `--start` and `--count` for a shorter range.
+
+The timer covers the scan after worker setup and self-checks. If a GPU batch
+reports a hit, its remaining suffix is scanned again to find any additional
+hits. The rate counts distinct nonces covered. Compare energy for the same
+complete range using a wall power meter. To estimate the incremental energy,
+subtract idle watts from average run watts, multiply by run seconds, and
+divide by 3,600 for watt-hours. For sustained use, repeat the sweep after
+the Mac has warmed up.
