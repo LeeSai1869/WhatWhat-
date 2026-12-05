@@ -601,3 +601,22 @@ result, it forces a tip change before submission, discards the result and
 the three queued headers, and submits a candidate built on the replacement
 tip. Use `--engine cpu` on Linux or pass `--datadir` and `--rpc-port` for a
 separate regtest node.
+
+## Live mainnet solo mining
+
+Start Bitcoin Core in mainnet mode if it is not already running, then let it
+sync. The solo runner requires a synced node that can serve
+`getblocktemplate` and a mainnet receiving address you control.
+
+```sh
+bitcoind -chain=main -server -daemon
+bitcoin-cli -chain=main getblockchaininfo
+python3 live_solo.py --seconds 60 --payout-address YOUR_MAINNET_ADDRESS
+```
+
+The runner uses GPU-side nonce stitching on Metal, checks the current tip
+during work and before submission, and verifies a qualifying header on the
+CPU. It refreshes the template on a tip change, nonce-space exhaustion, or
+after 30 seconds. Throughput counts dispatched work, including any work
+completed before a tip change was observed. The time budget starts after
+Metal initialization. Ctrl+C stops the session.

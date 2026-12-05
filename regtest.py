@@ -305,8 +305,8 @@ def mine_compact(prepared, budget, batch_size, check, scan, pool, workers, check
     return result
 
 
-def bitcoin_cli(executable, datadir, rpc_port=None):
-    command = [executable, "-regtest"]
+def bitcoin_cli(executable, datadir, rpc_port=None, *, chain="regtest"):
+    command = [executable, f"-chain={chain}"]
     if datadir is not None:
         command.append(f"-datadir={datadir}")
     if rpc_port is not None:
