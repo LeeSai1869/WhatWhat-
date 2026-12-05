@@ -586,3 +586,18 @@ The stitched mode writes complete 80-byte headers into a reusable shared
 buffer before each dispatch. The scan timer includes this preparation.
 Compare the reported throughput and check that the qualifying nonces agree.
 Reversing order on the second pair helps expose warm-up effects.
+
+## Rehearse a queued tip switch
+
+With Bitcoin Core running in regtest mode:
+
+```sh
+python3 queue_regtest.py --engine metal
+```
+
+This creates two local regtest blocks. It prepares four headers for one
+template by changing the coinbase extra nonce. After finding a qualifying
+result, it forces a tip change before submission, discards the result and
+the three queued headers, and submits a candidate built on the replacement
+tip. Use `--engine cpu` on Linux or pass `--datadir` and `--rpc-port` for a
+separate regtest node.

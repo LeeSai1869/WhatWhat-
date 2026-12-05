@@ -37,13 +37,15 @@ def compact_size(value):
     return b"\xff" + pack("<Q", value)
 
 
-def coinbase(height, reward, payout_script=b"\x51", witness_commitment=None):
+def coinbase(height, reward, payout_script=b"\x51", witness_commitment=None, *, extra_nonce=None):
     if 1 <= height <= 16:
         height_script = bytes([0x50 + height])
     else:
         encoded = height.to_bytes((height.bit_length() + 8) // 8, "little")
         height_script = bytes([len(encoded)]) + encoded
     script_sig = height_script + b"\x00"
+    if extra_nonce is not None:
+        script_sig += b"\x04" + pack("<I", extra_nonce)
 
     # OP_TRUE is the default for tests that do not use a wallet.
     outputs = pack("<Q", reward) + compact_size(len(payout_script)) + payout_script
@@ -80,7 +82,8 @@ def tip_guard(call, parent):
     return check
 
 
-def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha, path_cache=None):
+def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha, path_cache=None,
+                     *, extra_nonce=None):
     # Reject invalid fixed fields before touching transaction data or the path cache.
     parent = bytes.fromhex(template["previousblockhash"])
     if len(parent) != 32:
@@ -119,7 +122,8 @@ def prepare_template(template, payout_script=b"\x51", hash_pair=double_sha, path
     elif txids != wtxids:
         raise ValueError("Template includes witness transactions without a witness commitment")
 
-    tx = coinbase(template["height"], template["coinbasevalue"], payout_script, commitment)
+    tx = coinbase(template["height"], template["coinbasevalue"], payout_script, commitment,
+                  extra_nonce=extra_nonce)
     path = find_path(txids)
     root = stitch_merkle_root(double_sha(tx), path)
     if commitment is not None:
