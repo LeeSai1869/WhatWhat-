@@ -529,3 +529,22 @@ consensus so both strategies have room to run. If neither finds a qualifying
 result within the experiment budget, a consensus-target block advances the
 test chain. Use `--target-bits 0` to use the actual regtest target, where the
 common probes will usually find a winner before version ranking begins.
+
+## Test one-field-at-a-time header selection
+
+```sh
+python3 coordinate_bench.py --jobs 4000
+python3 coordinate_bench.py --jobs 4000 --seed 4000
+```
+
+Each synthetic job fixes the parent and nBits. Starting from the original
+header at nonce zero, the selector tries one change to version, timestamp,
+and Merkle root in that order. It keeps a change only when it lowers the
+hash and repeats until a pass makes no improvement. Probe results are
+reused if the selector returns to a header it already checked.
+
+The fixed baseline and selected header then get the same fresh nonce range,
+starting at one. Both arms are charged for the same probes. Probe hits are
+reported separately so the fresh hit rate measures whether the selection
+predicts results on unseen nonces. This uses an experimental target and
+synthetic templates.
