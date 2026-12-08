@@ -655,7 +655,8 @@ python3 record_replay.py live-solo-20261208-102211.jsonl --nonces 1048576 --targ
 
 At each new lowest logged hash, the replay fixes the version, parent, nBits,
 and anchor nonce. It probes a timestamp one second later and an earlier
-Merkle root from the same parent when available. It
+Merkle root from the same parent when available. When both are available,
+it also probes their combination. It
 compares the original and each variant on the same subsequent nonce
 range, excluding the anchor. These are offline header probes using a
 diagnostic target. This replay does not validate block bodies or submit work.

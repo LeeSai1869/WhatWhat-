@@ -23,6 +23,7 @@ def replay(rows, count, bits):
     best = 1 << 256
     previous_record = None
     totals = Counter()
+    comparisons = {}
     target = (1 << (256 - bits)) - 1
     fields = ("parent", "bits", "version", "timestamp", "root")
     for row in rows:
@@ -54,6 +55,8 @@ def replay(rows, count, bits):
             variants["timestamp +1s"] = replace(header, timestamp=header.timestamp + 1)
         if reference is not None and reference.root != header.root:
             variants["earlier Merkle root"] = replace(header, root=reference.root)
+            if "timestamp +1s" in variants:
+                variants["timestamp and root"] = replace(variants["timestamp +1s"], root=reference.root)
 
         stitchers = {name: HeaderStitcher(candidate) for name, candidate in variants.items()}
         scores = {name: int.from_bytes(stitcher.hash(nonce), "little")
@@ -72,6 +75,15 @@ def replay(rows, count, bits):
             results[name] = hits, minimum
             print(f"  {name:22} probe/original: {scores[name] / logged:8.3f} | "
                   f"{hits:3} hits | best {minimum:064x}")
+        original_hits, original_minimum = results["original"]
+        for name, (hits, minimum) in results.items():
+            if name == "original":
+                continue
+            stats = comparisons.setdefault(name, Counter())
+            stats["records"] += 1
+            stats["hits"] += hits
+            stats["original_hits"] += original_hits
+            stats["lower_minimum"] += minimum < original_minimum
         print(f"  Analyzer selected: {selected}")
         totals["records"] += 1
         totals["changed"] += selected != "original"
@@ -89,6 +101,9 @@ def replay(rows, count, bits):
     print(f"Diagnostic hits: original {totals['original']}, selected {totals['selected']}")
     print(f"Selected minimum: {totals['better']} better, {totals['worse']} worse, "
           f"{totals['records'] - totals['better'] - totals['worse']} tied")
+    for name, stats in comparisons.items():
+        print(f"{name}: {stats['hits']} vs {stats['original_hits']} original diagnostic hits | "
+              f"lower minimum in {stats['lower_minimum']}/{stats['records']} matched comparisons")
 
 
 def main():
