@@ -29,6 +29,7 @@ class LoggedScan:
         self.threshold = threshold
         self.logged = 0
         self.best = None
+        self.interval_best = None
 
     def scan(self, prefix, first, count, target):
         network_target = int.from_bytes(target, "little")
@@ -49,6 +50,8 @@ class LoggedScan:
                 self.logged += 1
                 if self.best is None or value < self.best:
                     self.best = value
+                if self.interval_best is None or value < self.interval_best:
+                    self.interval_best = value
                 self.record("low_hash", prefix=prefix.hex(), nonce=nonce, hash=digest[::-1].hex(),
                             hash_to_network_target=value / network_target,
                             meets_network_target=value <= network_target)
@@ -57,14 +60,39 @@ class LoggedScan:
         return 0
 
 
-def mine(call, scan, metal, payout_script, seconds, record=None, log_bits=35):
+def mine(call, scan, metal, payout_script, seconds, record=None, log_bits=35, report_seconds=300):
     if record:
         metal = LoggedScan(metal, record, (1 << (256 - log_bits)) - 1)
-        record("start", log_zero_bits=log_bits, seconds=seconds)
+        record("start", log_zero_bits=log_bits, seconds=seconds,
+               report_seconds=report_seconds)
     start = monotonic()
     deadline = start + seconds
-    next_report = start + 5
+    report_start = start
     attempts = switches = accepted = 0
+    previous_attempts = previous_hits = previous_switches = previous_accepted = 0
+
+    def report(now, *, final=False):
+        nonlocal report_start, previous_attempts, previous_hits, previous_switches, previous_accepted
+        duration = now - report_start
+        if duration <= 0 or (not final and duration < report_seconds):
+            return
+        hashes = attempts - previous_attempts
+        rate = hashes / duration
+        if record:
+            best = metal.interval_best
+            hits = metal.logged - previous_hits
+            record("interval", elapsed_seconds=now - start, duration_seconds=duration,
+                   distinct_hashes=hashes, hashes_per_second=rate, logged_hashes=hits,
+                   best_logged_hash=None if best is None else f"{best:064x}",
+                   tip_changes=switches - previous_switches,
+                   accepted_blocks=accepted - previous_accepted, partial=duration < report_seconds)
+            metal.interval_best = None
+            previous_hits = metal.logged
+        print(f"Interval: {hashes:,} hashes in {duration:.2f}s | {rate:,.0f} hashes/s",
+              flush=True)
+        report_start = now
+        previous_attempts, previous_switches, previous_accepted = attempts, switches, accepted
+
     extra_nonce = randbits(32)
     connection = sqlite3.connect(":memory:")
     try:
@@ -108,11 +136,7 @@ def mine(call, scan, metal, payout_script, seconds, record=None, log_bits=35):
                             accepted += 1
                             print(f"Bitcoin Core accepted candidate {block_id}", flush=True)
                             break
-                        now = monotonic()
-                        if now >= next_report:
-                            print(f"{attempts:,} hashes | {attempts / (now - start):,.0f} hashes/s",
-                                  flush=True)
-                            next_report = now + 5
+                        report(monotonic())
                 except StaleJob as stale:
                     attempts += stale.attempts
                     switches += 1
@@ -121,9 +145,13 @@ def mine(call, scan, metal, payout_script, seconds, record=None, log_bits=35):
                     if record:
                         record("coverage", prefix=header.prefix().hex(),
                                attempted_from_nonce=0, distinct_hashes=attempts - template_start)
+                    report(monotonic())
     finally:
         connection.close()
-        elapsed = monotonic() - start
+        ended = monotonic()
+        if record:
+            report(ended, final=True)
+        elapsed = ended - start
         if record:
             record("summary", distinct_hashes=attempts, elapsed_seconds=elapsed,
                    tip_changes=switches, accepted_blocks=accepted, logged_hashes=metal.logged,
@@ -145,7 +173,10 @@ def main():
     parser.add_argument("--rpc-port", type=int)
     parser.add_argument("--log", type=Path, help="write sampled low hashes and template coverage to a new JSONL file")
     parser.add_argument("--log-bits", type=int, default=35, help="leading zero bits required for a logged hash")
+    parser.add_argument("--report-seconds", type=int, help="seconds between progress summaries")
     args = parser.parse_args()
+    if args.report_seconds is not None and args.report_seconds < 1:
+        parser.error("--report-seconds must be positive")
     if not 24 <= args.log_bits <= 255:
         parser.error("--log-bits must be between 24 and 255")
     if args.seconds < 1:
@@ -170,7 +201,8 @@ def main():
                 def record(event, **fields):
                     print(json.dumps({"event": event, **fields}), file=log)
 
-            mine(call, None, metal, payout_script, args.seconds, record, args.log_bits)
+            mine(call, None, metal, payout_script, args.seconds, record, args.log_bits,
+                 args.report_seconds or (300 if record else 5))
     except KeyboardInterrupt:
         parser.exit(130, "Stopped by user\n")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

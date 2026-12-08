@@ -635,3 +635,14 @@ At 697 MH/s, expect about six diagnostic hits in five minutes on average.
 A hit can be submitted only if it also meets the actual network target.
 The GPU repeats the suffix of a batch after a diagnostic hit to catch any
 later hits, so the reported coverage excludes this repeated work.
+
+For a three-hour run, use `--seconds 10800 --report-seconds 300` with
+`--log`. The JSONL file gets an `interval` event every five minutes with
+the interval's distinct hashes, throughput, diagnostic hit count, best
+logged hash, tip changes, and accepted blocks. A partial final interval is
+written at shutdown along with the session summary. Read the interval
+events from another terminal while the miner continues running:
+
+```sh
+grep '"event": "interval"' path-to-live-log.jsonl | tail -5
+```
