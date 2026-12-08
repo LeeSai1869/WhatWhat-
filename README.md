@@ -660,3 +660,22 @@ it also probes their combination. It
 compares the original and each variant on the same subsequent nonce
 range, excluding the anchor. These are offline header probes using a
 diagnostic target. This replay does not validate block bodies or submit work.
+
+### Live four-field search experiment
+
+Add `--adaptive` to a logged live run. When a normal GPU sweep sets a
+diagnostic record for the current tip, the experiment uses its version,
+timestamp, Merkle root and nonce as the starting point. It tests one
+held field at a time and gives pairs shared across successive records
+priority. Each phase tries up to 64 unique headers, within an overall
+limit of 512 adaptive probes per trigger. Parent and nBits come from
+the Bitcoin Core template.
+
+Probes run on the CPU between GPU batches. The experiment also samples
+an equally sized comparison group from the same candidate domain,
+subject to the session deadline or a qualifying result. A logged
+`adaptive_trial` includes the per-group work and minima, plus the held
+fields and any record from each phase. Interval and session
+`adaptive_hashes` counts include both groups. This small probe budget
+tests operation and overhead during a regular mining session. It
+provides limited statistical power for comparing rare hashes.
