@@ -8,13 +8,31 @@ from miner import UINT32, double_sha
 FIELDS = ("version", "timestamp", "merkle_root", "nonce")
 
 
-def search(anchor, anchor_hash, domain, evaluate, budget, phase_size=64):
+class PairHistory:
+    def __init__(self):
+        self.overlaps = Counter()
+        self.work = Counter()
+
+    def remember(self, shared):
+        indices = sorted(FIELDS.index(field) for field in shared)
+        self.overlaps.update(combinations(indices, 2))
+
+    def charge(self, held, hashes):
+        if len(held) == 2:
+            self.work[tuple(sorted(FIELDS.index(field) for field in held))] += hashes
+
+    def rank(self, pairs):
+        return sorted(pairs, key=lambda pair: (-self.overlaps[pair], self.work[pair], pair))
+
+
+def search(anchor, anchor_hash, domain, evaluate, budget, phase_size=64, history=None):
     """Return the best candidate, number tested and the phase history."""
     current, best = anchor, anchor_hash
     seen = {anchor}
-    overlaps = Counter()
+    history = PairHistory() if history is None else history
     phases = []
-    fixed_sets = [(index,) for index in range(len(FIELDS))]
+    singles = [(index,) for index in range(len(FIELDS))]
+    fixed_sets = history.rank(pair for pair, count in history.overlaps.items() if count >= 2) + singles
     while len(seen) - 1 < budget and fixed_sets:
         fixed = fixed_sets.pop(0)
         tested = 0
@@ -33,17 +51,17 @@ def search(anchor, anchor_hash, domain, evaluate, budget, phase_size=64):
             tested += 1
             if value < best:
                 same = [i for i, (old, new) in enumerate(zip(current, candidate)) if old == new]
-                overlaps.update(combinations(same, 2))
                 current, best = candidate, value
                 record = dict(zip(FIELDS, (current[0], current[1], current[2][::-1].hex(), current[3])))
                 record["shared"] = [FIELDS[i] for i in same]
-                pairs = sorted(combinations(same, 2), key=lambda pair: -overlaps[pair])
-                fixed_sets = pairs + [(index,) for index in range(len(FIELDS))]
+                history.remember(record["shared"])
+                fixed_sets = history.rank(combinations(same, 2)) + singles
                 break
             if tested == phase_size or len(seen) - 1 >= budget:
                 break
         phases.append({"held": [FIELDS[i] for i in fixed], "hashes": tested,
                        "minimum": None if candidate_low is None else f"{candidate_low:064x}"})
+        history.charge(phases[-1]["held"], tested)
         if record is not None:
             phases[-1]["record"] = record
         if stopped:

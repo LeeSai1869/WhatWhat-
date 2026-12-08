@@ -12,7 +12,7 @@ import sqlite3
 import subprocess
 from time import monotonic
 
-from adaptive_search import candidates, hash_candidate, search
+from adaptive_search import FIELDS, PairHistory, candidates, hash_candidate, search
 from filter_regtest import read_template
 from merkle_cache import MerklePathCache
 from metal_engine import open_metal_worker
@@ -66,7 +66,7 @@ class LoggedScan:
         return 0
 
 
-def explore(template, base, alternates, anchor_nonce, anchor_hash, check, deadline):
+def explore(template, base, alternates, anchor_nonce, anchor_hash, check, deadline, history=None):
     base_header, _, target = base
     bodies = {job[0].root: job for job in (base, *alternates)}
     reserved = set(template.get("vbavailable", {}).values())
@@ -99,7 +99,7 @@ def explore(template, base, alternates, anchor_nonce, anchor_hash, check, deadli
         return value
 
     check(0)
-    best, value, attempts, phases = search(anchor, anchor_hash, domain, evaluate, budget=512)
+    best, value, attempts, phases = search(anchor, anchor_hash, domain, evaluate, budget=512, history=history)
     control_count = 0
     control_best = None
     if winner is None and attempts:
@@ -163,6 +163,8 @@ def mine(call, scan, metal, payout_script, seconds, record=None, log_bits=35, re
     extra_nonce = randbits(32)
     adaptive_parent = None
     parent_best = None
+    parent_record = None
+    history = None
     connection = sqlite3.connect(":memory:")
     try:
         cache = MerklePathCache(connection)
@@ -172,7 +174,8 @@ def mine(call, scan, metal, payout_script, seconds, record=None, log_bits=35, re
                 parent = template["previousblockhash"]
                 check = tip_guard(call, parent)
                 if parent != adaptive_parent:
-                    adaptive_parent, parent_best = parent, None
+                    adaptive_parent, parent_best, parent_record = parent, None, None
+                    history = PairHistory() if adaptive else None
                 prepared = prepare_template(template, payout_script, path_cache=cache,
                                             extra_nonce=extra_nonce)
                 extra_nonce = (extra_nonce + 1) % UINT32
@@ -202,19 +205,29 @@ def mine(call, scan, metal, payout_script, seconds, record=None, log_bits=35, re
                             if adaptive and metal.batch_best is not None:
                                 value, anchor_nonce = metal.batch_best
                                 if parent_best is None or value < parent_best:
-                                    parent_best = value
+                                    anchor_fields = (header.version, header.timestamp, header.root, anchor_nonce)
+                                    shared = [field for field, current, prior
+                                              in zip(FIELDS, anchor_fields, parent_record or ())
+                                              if current == prior]
                                     alternates = [
                                         prepare_template(template, payout_script, path_cache=cache,
                                                          extra_nonce=(extra_nonce + i) % UINT32)
                                         for i in range(3)
                                     ]
                                     extra_nonce = (extra_nonce + len(alternates)) % UINT32
+                                    check(0)
+                                    history.remember(shared)
                                     candidate, used, details = explore(
-                                        template, prepared, alternates, anchor_nonce, value, check, deadline)
+                                        template, prepared, alternates, anchor_nonce, value, check, deadline,
+                                        history)
                                     adaptive_attempts += used
                                     attempts += used
                                     parent_best = int(details["best_hash"], 16)
+                                    parent_record = (details["version"], details["timestamp"],
+                                                     bytes.fromhex(details["merkle_root"])[::-1],
+                                                     details["nonce"])
                                     record("adaptive_trial", prefix=header.prefix().hex(),
+                                           parent=parent, anchor_shared=shared,
                                            distinct_hashes=used, **details)
                         else:
                             attempts += done

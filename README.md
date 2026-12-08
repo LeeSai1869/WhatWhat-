@@ -679,3 +679,10 @@ fields and any record from each phase. Interval and session
 `adaptive_hashes` counts include both groups. This small probe budget
 tests operation and overhead during a regular mining session. It
 provides limited statistical power for comparing rare hashes.
+
+The analyzer shares its best record, pair observations, and per-pair
+probe counts across templates that extend the same parent. Repeated
+pairs can be tried first on that parent, with less-tested pairs taking
+precedence when observation counts tie. A change of parent clears this
+working history. The JSONL keeps the completed trials for review, and
+each trial names its parent hash.
