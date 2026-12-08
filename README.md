@@ -686,3 +686,24 @@ pairs can be tried first on that parent, with less-tested pairs taking
 precedence when observation counts tie. A change of parent clears this
 working history. The JSONL keeps the completed trials for review, and
 each trial names its parent hash.
+
+### Continuous GPU timestamp comparison
+
+```sh
+python3 live_solo.py --timestamp-compare --seconds 0 --report-seconds 600 \
+  --payout-address YOUR_MAINNET_ADDRESS \
+  --log "live-solo-timestamp-$(date +%Y%m%d-%H%M%S).jsonl"
+```
+
+The miner locks the timestamp of the lowest diagnostic hash in the first
+batch with a hit on each parent. Once the two timestamps differ, each
+pair holds the parent, version, nBits, Merkle root, and nonce range
+constant. Both arms use the same GPU kernel. Dispatch order alternates.
+The diagnostic cutoff defaults to 28 leading zero bits in this mode.
+Candidates must still meet the Bitcoin network target before submission.
+
+The JSONL records matched pairs, unpaired work, parent changes, and
+interval summaries. Hits in the summary count matched work only. Reported
+best ratios are cumulative. Use Ctrl+C to stop and write the final summary,
+then pull and start a new log when testing a different build. A positive
+`--seconds` value sets a fixed run length.
