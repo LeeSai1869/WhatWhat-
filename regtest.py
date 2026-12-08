@@ -166,7 +166,7 @@ def mine_prepared(prepared, budget, batch_size, first_nonce=0, check=None, progr
 
 
 def mine_native(prepared, budget, batch_size, first_nonce, check, scan, pool, workers,
-                progress=None, metal=None):
+                progress=None, metal=None, *, force_final_check=True):
     header, body, target = prepared
     prefix = header.prefix()
     target_bytes = target.to_bytes(32, "little")
@@ -207,7 +207,8 @@ def mine_native(prepared, budget, batch_size, first_nonce, check, scan, pool, wo
                 if double_sha(prefix + encoded) != digest or int.from_bytes(digest, "little") > target:
                     raise RuntimeError("Native worker returned an invalid proof of work")
                 return prefix + encoded + body, digest[::-1].hex(), attempts, perf_counter() - start
-    check(attempts, force=True)
+    if force_final_check:
+        check(attempts, force=True)
     raise NoQualifyingNonce(f"No qualifying nonce in {budget:,} attempts")
 
 

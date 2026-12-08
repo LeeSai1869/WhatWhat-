@@ -43,7 +43,7 @@ def mine(call, scan, metal, payout_script, seconds):
                         try:
                             block, block_id, done, _ = mine_native(
                                 prepared, count, 32768, nonce, check, scan, pool,
-                                0 if metal else 1, metal=metal)
+                                0 if metal else 1, metal=metal, force_final_check=False)
                         except NoQualifyingNonce:
                             attempts += count
                             nonce += count
