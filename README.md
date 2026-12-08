@@ -620,3 +620,18 @@ CPU. It refreshes the template on a tip change, nonce-space exhaustion, or
 after 30 seconds. Throughput counts dispatched work, including any work
 completed before a tip change was observed. The time budget starts after
 Metal initialization. Ctrl+C stops the session.
+
+### Record low hashes during a live run
+
+```sh
+python3 live_solo.py --seconds 300 --payout-address YOUR_MAINNET_ADDRESS \
+  --log "live-solo-$(date +%Y%m%d-%H%M%S).jsonl"
+```
+
+The JSONL file records the template fields, distinct nonce coverage, and
+every diagnostic hash with at least 35 leading zero bits. These records
+include the nonce and the ratio of the hash to the network target.
+At 697 MH/s, expect about six diagnostic hits in five minutes on average.
+A hit can be submitted only if it also meets the actual network target.
+The GPU repeats the suffix of a batch after a diagnostic hit to catch any
+later hits, so the reported coverage excludes this repeated work.
