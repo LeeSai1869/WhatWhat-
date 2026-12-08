@@ -653,9 +653,9 @@ grep '"event": "interval"' path-to-live-log.jsonl | tail -5
 python3 record_replay.py live-solo-20261208-102211.jsonl --nonces 1048576 --target-bits 19
 ```
 
-At each new lowest logged hash, the replay fixes the parent, nBits and
-anchor nonce, then probes one version bit, a timestamp one second later,
-and an earlier Merkle root from the same parent when available. It
+At each new lowest logged hash, the replay fixes the version, parent, nBits,
+and anchor nonce. It probes a timestamp one second later and an earlier
+Merkle root from the same parent when available. It
 compares the original and each variant on the same subsequent nonce
 range, excluding the anchor. These are offline header probes using a
 diagnostic target. This replay does not validate block bodies or submit work.

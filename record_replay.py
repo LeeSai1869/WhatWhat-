@@ -49,7 +49,7 @@ def replay(rows, count, bits):
         if reference is None or reference.parent != header.parent:
             reference = comparison_templates[row["prefix"]]
         previous_record = header
-        variants = {"original": header, "version bit 13": replace(header, version=header.version ^ (1 << 13))}
+        variants = {"original": header}
         if header.timestamp + 1 < UINT32:
             variants["timestamp +1s"] = replace(header, timestamp=header.timestamp + 1)
         if reference is not None and reference.root != header.root:
