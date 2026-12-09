@@ -420,8 +420,8 @@ def main():
         parser.error("--report-seconds must be positive")
     if not 24 <= log_bits <= 255:
         parser.error("--log-bits must be between 24 and 255")
-    if args.seconds < 0 or (args.seconds == 0 and not args.timestamp_compare):
-        parser.error("--seconds must be positive, or 0 for continuous timestamp comparison")
+    if args.seconds < 0 or (args.seconds == 0 and not (args.timestamp_compare or args.digit_search)):
+        parser.error("--seconds must be positive, or 0 for continuous timestamp comparison or digit search")
     try:
         call = bitcoin_cli(args.bitcoin_cli, args.datadir, args.rpc_port, chain="main")
         info = json.loads(call("getblockchaininfo"))

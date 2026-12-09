@@ -35,7 +35,7 @@ def select(scores):
 
 
 def run_digits(call, metal, payout_script, seconds, record, scan_class):
-    deadline = monotonic() + seconds
+    deadline = monotonic() + seconds if seconds else float("inf")
     scan = scan_class(metal, lambda *_a, **_kw: None, CUTOFF)
     accepted = attempts = rounds = 0
     try:
