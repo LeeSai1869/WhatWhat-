@@ -62,11 +62,15 @@ def select(scores):
                               for row in sorted(scores, key=key)[:3]))
 
 
-def run_digits(call, metal, payout_script, seconds, record, scan_class, *, all_first_digits=True, compare_strategies=False):
+def run_digits(call, metal, payout_script, seconds, record, scan_class, *,
+               all_first_digits=True, compare_strategies=False, start_at_second=False,
+               timestamps_per_round=4):
     deadline = monotonic() + seconds if seconds else float("inf")
     scan = scan_class(metal, lambda *_a, **_kw: None, CUTOFF)
     accepted = attempts = rounds = suffix_stages = 0
     strategy = 'all-first-digits' if all_first_digits else 'masked-first-digits'
+    if start_at_second:
+        strategy = 'second-digit-first'
     strategies = ('all-first-digits', 'masked-first-digits') if compare_strategies else (strategy,)
     if compare_strategies:
         strategy = 'combined'
@@ -81,13 +85,19 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class, *, all_f
             base = header.version & 0xffffffff
             submission_mask = VERSION_MASK & ~protected
             encoded_target = target.to_bytes(32, 'little')
-            prefixes = {name: [base] for name in strategies}
+            first_digit = 2 if start_at_second else 1
+            seeds = [base]
+            if start_at_second:
+                seeds = [v for v in versions_at(base, [base], 1, all_first_digits=False)
+                         if ((v ^ base) & ~submission_mask) == 0]
+            prefixes = {name: seeds for name in strategies}
             last_ts = header.timestamp - 1
             record('digit_job', strategy=strategy, parent=parent, height=template['height'],
                    merkle_root=header.root[::-1].hex(), base_version=f'{base:08x}',
-                   bits=f'{header.bits:08x}', nonces_per_sweep=UINT32, diagnostic_zero_bits=28)
+                   bits=f'{header.bits:08x}', nonces_per_sweep=UINT32, diagnostic_zero_bits=28,
+                   first_digit=first_digit, timestamps_per_round=timestamps_per_round)
             try:
-                for depth in range(1, 6):
+                for depth in range(first_digit, 6):
                     exhaustive = depth == 5
                     candidates = {}
                     if exhaustive:
@@ -111,7 +121,7 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class, *, all_f
                         continue
                     scores = {v: dict(version=v, hits=0, minima=[], batches=0) for v in choices}
                     samples = []
-                    sample_count = 1 if exhaustive else 4
+                    sample_count = 1 if exhaustive else timestamps_per_round
                     for sample in range(sample_count):
                         check(0, force=True)
                         if monotonic() >= deadline:

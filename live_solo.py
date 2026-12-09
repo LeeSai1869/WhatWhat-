@@ -444,8 +444,14 @@ def main():
                              help="start with first digits permitted by the job mask")
     digit_modes.add_argument("--digit-search-combined", dest="digit_search", action="store_const",
                              const="combined", help="compare both digit strategies with shared sweeps")
+    digit_modes.add_argument("--digit-search-fast", dest="digit_search", action="store_const", const="fast",
+                             help="start at digit two with submission-eligible version families")
+    parser.add_argument("--digit-timestamps", type=int, metavar="COUNT",
+                        help="matched timestamps per round for --digit-search-fast (default: 1)")
     args = parser.parse_args()
     timestamp_test = args.timestamp_compare or args.timestamp_window_compare
+    if args.digit_timestamps is not None and (args.digit_search != "fast" or args.digit_timestamps < 1):
+        parser.error("--digit-timestamps requires --digit-search-fast and a positive count")
     if args.digit_search and (not args.log or args.adaptive or timestamp_test):
         parser.error("Digit search requires --log and its own session")
     if timestamp_test and (not args.log or args.adaptive):
@@ -484,7 +490,10 @@ def main():
 
                 run_digits(call, metal, payout_script, args.seconds, record, LoggedScan,
                            all_first_digits=args.digit_search == "all",
-                           compare_strategies=args.digit_search == "combined")
+                           compare_strategies=args.digit_search == "combined",
+                           start_at_second=args.digit_search == "fast",
+                           timestamps_per_round=(args.digit_timestamps or 1)
+                           if args.digit_search == "fast" else 4)
             elif timestamp_test:
                 compare_timestamps(call, metal, payout_script, args.seconds, record,
                                    log_bits, args.report_seconds or 300, window=args.timestamp_window_compare)
