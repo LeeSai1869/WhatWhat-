@@ -13,9 +13,9 @@ BATCH = 1 << 25
 CUTOFF = (1 << 228) - 1
 
 
-def versions_at(base, prefixes, digit):
+def versions_at(base, prefixes, digit, *, all_first_digits=True):
     shift = (8 - digit) * 4
-    mask = 15 if digit == 1 else (VERSION_MASK >> shift) & 15
+    mask = 15 if digit == 1 and all_first_digits else (VERSION_MASK >> shift) & 15
     return sorted({(v & ~(mask << shift)) | (choice << shift)
                    for v in prefixes for choice in range(16) if choice & ~mask == 0}
                   | {base})
@@ -60,10 +60,11 @@ def select(scores):
                               for row in sorted(scores, key=key)[:3]))
 
 
-def run_digits(call, metal, payout_script, seconds, record, scan_class):
+def run_digits(call, metal, payout_script, seconds, record, scan_class, *, all_first_digits=True):
     deadline = monotonic() + seconds if seconds else float("inf")
     scan = scan_class(metal, lambda *_a, **_kw: None, CUTOFF)
     accepted = attempts = rounds = suffix_stages = 0
+    strategy = 'all-first-digits' if all_first_digits else 'masked-first-digits'
     try:
         while monotonic() < deadline:
             template = read_template(call)
@@ -77,7 +78,7 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
             encoded_target = target.to_bytes(32, 'little')
             prefixes = [base]
             last_ts = header.timestamp - 1
-            record('digit_job', parent=parent, height=template['height'],
+            record('digit_job', strategy=strategy, parent=parent, height=template['height'],
                    merkle_root=header.root[::-1].hex(), base_version=f'{base:08x}',
                    bits=f'{header.bits:08x}', nonces_per_sweep=UINT32, diagnostic_zero_bits=28)
             try:
@@ -87,7 +88,9 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
                         priority, remaining = suffix_order(base, prefixes, protected)
                         choices = priority + remaining
                     else:
-                        choices = versions_at(base, prefixes, depth)
+                        choices = versions_at(base, prefixes, depth, all_first_digits=all_first_digits)
+                        if not all_first_digits:
+                            choices = [v for v in choices if ((v ^ base) & ~submission_mask) == 0]
                     if len(choices) == 1 and not exhaustive:
                         continue
                     scores = {v: dict(version=v, hits=0, minima=[], batches=0) for v in choices}
@@ -186,5 +189,5 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
             except StaleJob:
                 record('digit_restart', parent=parent, reason='tip_changed')
     finally:
-        record('summary', mode='digits', distinct_hashes=attempts, completed_rounds=rounds,
+        record('summary', mode='digits', strategy=strategy, distinct_hashes=attempts, completed_rounds=rounds,
                completed_suffix_stages=suffix_stages, accepted_blocks=accepted)

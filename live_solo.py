@@ -407,10 +407,14 @@ def main():
     parser.add_argument("--adaptive", action="store_true", help="probe four header fields after a new low for the current tip")
     parser.add_argument("--timestamp-compare", action="store_true",
                         help="compare a locked record timestamp against the current template on the GPU")
-    parser.add_argument("--digit-search", action="store_true", help="compare version digits across changing timestamps")
+    digit_modes = parser.add_mutually_exclusive_group()
+    digit_modes.add_argument("--digit-search", dest="digit_search", action="store_const", const="all",
+                             help="start with all 16 first digits")
+    digit_modes.add_argument("--digit-search-masked", dest="digit_search", action="store_const", const="masked",
+                             help="start with first digits permitted by the job mask")
     args = parser.parse_args()
     if args.digit_search and (not args.log or args.adaptive or args.timestamp_compare):
-        parser.error("--digit-search requires --log and its own session")
+        parser.error("Digit search requires --log and its own session")
     if args.timestamp_compare and (not args.log or args.adaptive):
         parser.error("--timestamp-compare requires --log and cannot be combined with --adaptive")
     log_bits = args.log_bits if args.log_bits is not None else (28 if args.timestamp_compare else 35)
@@ -445,7 +449,8 @@ def main():
             if args.digit_search:
                 from live_digits import run_digits
 
-                run_digits(call, metal, payout_script, args.seconds, record, LoggedScan)
+                run_digits(call, metal, payout_script, args.seconds, record, LoggedScan,
+                           all_first_digits=args.digit_search == "all")
             elif args.timestamp_compare:
                 compare_timestamps(call, metal, payout_script, args.seconds, record,
                                    log_bits, args.report_seconds or 300)
