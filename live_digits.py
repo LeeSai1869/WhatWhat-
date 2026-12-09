@@ -10,7 +10,7 @@ from regtest import StaleJob, prepare_template, tip_guard
 
 VERSION_MASK = 0x1fffe000
 BATCH = 1 << 25
-CUTOFF = (1 << 236) - 1
+CUTOFF = (1 << 228) - 1
 
 
 def versions_at(base, prefixes, digit):
@@ -51,7 +51,8 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
             prefixes = [base]
             last_ts = header.timestamp - 1
             record('digit_job', parent=parent, height=template['height'],
-                   merkle_root=header.root[::-1].hex(), base_version=f'{base:08x}')
+                   merkle_root=header.root[::-1].hex(), base_version=f'{base:08x}',
+                   bits=f'{header.bits:08x}', nonces_per_sweep=UINT32, diagnostic_zero_bits=28)
             try:
                 for depth in range(1, 5):
                     choices = [v for v in versions_at(base, prefixes, depth) if allowed(v)]
@@ -68,8 +69,7 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
                             sleep(0.1)
                             timestamp = max(header.timestamp, int(time()))
                         last_ts = timestamp
-                        first = randbits(7) * BATCH
-                        samples.append(dict(timestamp=timestamp, nonce_start=first, nonce_count=BATCH))
+                        samples.append(dict(timestamp=timestamp, nonce_start=0, nonce_count=UINT32))
                         order = choices if sample % 2 == 0 else choices[::-1]
                         for v in order:
                             if monotonic() >= deadline:
@@ -79,29 +79,50 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
                             prefix = candidate.prefix()
                             scan.batch_best = None
                             before = scan.logged
-                            hit = scan.scan(prefix, first, BATCH, target.to_bytes(32, 'little'))
-                            attempts += hit or BATCH
+                            stop = 0
+                            try:
+                                for first in range(0, UINT32, BATCH):
+                                    if monotonic() >= deadline:
+                                        return
+                                    check(0)
+                                    count = min(BATCH, UINT32 - first)
+                                    hit = scan.scan(prefix, first, count, target.to_bytes(32, 'little'))
+                                    stop = first + (hit or count)
+                                    attempts += hit or count
+                                    if hit:
+                                        nonce = stop - 1
+                                        block = prefix + pack('<I', nonce) + body
+                                        digest = double_sha(block[:80])[::-1].hex()
+                                        record('qualifying_nonce', parent=parent, header=block[:80].hex(),
+                                               nonce=nonce, hash=digest)
+                                        check(0, force=True)
+                                        response = call('submitblock', stdin=block.hex() + '\n')
+                                        if response not in ('', 'null'):
+                                            if call('getbestblockhash') != parent:
+                                                raise StaleJob(0)
+                                            raise RuntimeError(f'Bitcoin Core rejected digit candidate: {response}')
+                                        accepted += 1
+                                        record('accepted', parent=parent, hash=digest)
+                                        raise StaleJob(0)
+                            finally:
+                                best = scan.batch_best
+                                record('digit_sweep', parent=parent, depth=depth, timestamp=timestamp,
+                                       prefix=prefix.hex(), version=f'{v:08x}', nonce_start=0,
+                                       nonce_stop_exclusive=stop, complete=stop == UINT32,
+                                       hits=scan.logged - before,
+                                       best_nonce=best[1] if best else None,
+                                       best_hash=f'{best[0]:064x}' if best else None,
+                                       best_ratio=best[0] / target if best else None)
                             row = scores[v]
                             row['batches'] += 1
                             row['hits'] += scan.logged - before
                             if scan.batch_best:
                                 row['minima'].append(scan.batch_best[0])
-                            if hit:
-                                check(0, force=True)
-                                block = prefix + pack('<I', first + hit - 1) + body
-                                response = call('submitblock', stdin=block.hex() + '\n')
-                                if response not in ('', 'null'):
-                                    if call('getbestblockhash') != parent:
-                                        raise StaleJob(0)
-                                    raise RuntimeError(f'Bitcoin Core rejected digit candidate: {response}')
-                                accepted += 1
-                                record('accepted', parent=parent, hash=double_sha(block[:80])[::-1].hex())
-                                raise StaleJob(0)
                         check(0, force=True)
                     rounds += 1
                     prefixes = select(scores.values())
                     rows = [dict(version=f'{r["version"]:08x}', hits=r['hits'],
-                                 batches=r['batches'], sampled_minima=len(r['minima']),
+                                 batches=r['batches'], recorded_minima=len(r['minima']),
                                  minimum_ratio=min(r['minima']) / target if r['minima'] else None,
                                  average_ratio=sum(r['minima']) / (4 * target)
                                  if len(r['minima']) == 4 else None)
