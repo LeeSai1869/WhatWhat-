@@ -35,7 +35,7 @@ class LoggedScan:
         self.interval_best = None
         self.batch_best = None
 
-    def scan(self, prefix, first, count, target):
+    def scan(self, prefix, first, count, target, *, stop_on_target=True):
         network_target = int.from_bytes(target, "little")
         cutoff = max(network_target, self.threshold)
         encoded_cutoff = cutoff.to_bytes(32, "little")
@@ -61,7 +61,7 @@ class LoggedScan:
                 self.record("low_hash", prefix=prefix.hex(), nonce=nonce, hash=digest[::-1].hex(),
                             hash_to_network_target=value / network_target,
                             meets_network_target=value <= network_target)
-            if value <= network_target:
+            if stop_on_target and value <= network_target:
                 return offset
         return 0
 

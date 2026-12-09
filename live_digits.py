@@ -15,7 +15,7 @@ CUTOFF = (1 << 228) - 1
 
 def versions_at(base, prefixes, digit):
     shift = (8 - digit) * 4
-    mask = (VERSION_MASK >> shift) & 15
+    mask = 15 if digit == 1 else (VERSION_MASK >> shift) & 15
     return sorted({(v & ~(mask << shift)) | (choice << shift)
                    for v in prefixes for choice in range(16) if choice & ~mask == 0}
                   | {base})
@@ -40,8 +40,10 @@ def suffix_completions(prefixes, protected):
 def suffix_order(base, prefixes, protected):
     shortlisted = suffix_completions(prefixes, protected)
     priority = [version for version in shortlisted if version >> 28 in (2, 3)]
-    remaining = sorted(set(version_combinations([base], VERSION_MASK & ~protected))
-                       - set(priority))
+    other_shortlisted = [version for version in shortlisted if version >> 28 not in (2, 3)]
+    remaining = other_shortlisted + sorted(
+        set(version_combinations([base], VERSION_MASK & ~protected)) - set(shortlisted)
+    )
     return priority, remaining
 
 
@@ -71,7 +73,8 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
             protected = int(template.get('vbrequired', 0))
             # Leave the template's required bits untouched even inside the rolling mask.
             base = header.version & 0xffffffff
-            allowed = lambda value: (value & protected) == (base & protected)
+            submission_mask = VERSION_MASK & ~protected
+            encoded_target = target.to_bytes(32, 'little')
             prefixes = [base]
             last_ts = header.timestamp - 1
             record('digit_job', parent=parent, height=template['height'],
@@ -84,7 +87,7 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
                         priority, remaining = suffix_order(base, prefixes, protected)
                         choices = priority + remaining
                     else:
-                        choices = [v for v in versions_at(base, prefixes, depth) if allowed(v)]
+                        choices = versions_at(base, prefixes, depth)
                     if len(choices) == 1 and not exhaustive:
                         continue
                     scores = {v: dict(version=v, hits=0, minima=[], batches=0) for v in choices}
@@ -116,6 +119,7 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
                                       flush=True)
                             candidate = replace(header, timestamp=timestamp, version=v)
                             prefix = candidate.prefix()
+                            can_submit = ((v ^ base) & ~submission_mask) == 0
                             scan.batch_best = None
                             before = scan.logged
                             stop = 0
@@ -125,7 +129,8 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
                                         return
                                     check(0)
                                     count = min(BATCH, UINT32 - first)
-                                    hit = scan.scan(prefix, first, count, target.to_bytes(32, 'little'))
+                                    hit = scan.scan(prefix, first, count, encoded_target,
+                                                    stop_on_target=can_submit)
                                     stop = first + (hit or count)
                                     attempts += hit or count
                                     if hit:
@@ -147,6 +152,7 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
                                 best = scan.batch_best
                                 record('digit_sweep', parent=parent, depth=depth, timestamp=timestamp,
                                        prefix=prefix.hex(), version=f'{v:08x}', nonce_start=0,
+                                       submission_eligible=can_submit,
                                        nonce_stop_exclusive=stop, complete=stop == UINT32,
                                        hits=scan.logged - before,
                                        best_nonce=best[1] if best else None,
