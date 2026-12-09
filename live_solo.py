@@ -412,6 +412,8 @@ def main():
                              help="start with all 16 first digits")
     digit_modes.add_argument("--digit-search-masked", dest="digit_search", action="store_const", const="masked",
                              help="start with first digits permitted by the job mask")
+    digit_modes.add_argument("--digit-search-combined", dest="digit_search", action="store_const",
+                             const="combined", help="compare both digit strategies with shared sweeps")
     args = parser.parse_args()
     if args.digit_search and (not args.log or args.adaptive or args.timestamp_compare):
         parser.error("Digit search requires --log and its own session")
@@ -450,7 +452,8 @@ def main():
                 from live_digits import run_digits
 
                 run_digits(call, metal, payout_script, args.seconds, record, LoggedScan,
-                           all_first_digits=args.digit_search == "all")
+                           all_first_digits=args.digit_search == "all",
+                           compare_strategies=args.digit_search == "combined")
             elif args.timestamp_compare:
                 compare_timestamps(call, metal, payout_script, args.seconds, record,
                                    log_bits, args.report_seconds or 300)

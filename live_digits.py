@@ -48,6 +48,8 @@ def suffix_order(base, prefixes, protected):
 
 
 def select(scores):
+    scores = list(scores)
+
     def minimum(row):
         return min(row['minima'], default=1 << 256)
 
@@ -60,11 +62,14 @@ def select(scores):
                               for row in sorted(scores, key=key)[:3]))
 
 
-def run_digits(call, metal, payout_script, seconds, record, scan_class, *, all_first_digits=True):
+def run_digits(call, metal, payout_script, seconds, record, scan_class, *, all_first_digits=True, compare_strategies=False):
     deadline = monotonic() + seconds if seconds else float("inf")
     scan = scan_class(metal, lambda *_a, **_kw: None, CUTOFF)
     accepted = attempts = rounds = suffix_stages = 0
     strategy = 'all-first-digits' if all_first_digits else 'masked-first-digits'
+    strategies = ('all-first-digits', 'masked-first-digits') if compare_strategies else (strategy,)
+    if compare_strategies:
+        strategy = 'combined'
     try:
         while monotonic() < deadline:
             template = read_template(call)
@@ -76,7 +81,7 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class, *, all_f
             base = header.version & 0xffffffff
             submission_mask = VERSION_MASK & ~protected
             encoded_target = target.to_bytes(32, 'little')
-            prefixes = [base]
+            prefixes = {name: [base] for name in strategies}
             last_ts = header.timestamp - 1
             record('digit_job', strategy=strategy, parent=parent, height=template['height'],
                    merkle_root=header.root[::-1].hex(), base_version=f'{base:08x}',
@@ -84,13 +89,24 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class, *, all_f
             try:
                 for depth in range(1, 6):
                     exhaustive = depth == 5
+                    candidates = {}
                     if exhaustive:
-                        priority, remaining = suffix_order(base, prefixes, protected)
+                        for name, selected in prefixes.items():
+                            candidates[name] = suffix_completions(selected, protected)
+                        selected = sorted({v for values in prefixes.values() for v in values})
+                        priority, remaining = suffix_order(base, selected, protected)
                         choices = priority + remaining
                     else:
-                        choices = versions_at(base, prefixes, depth, all_first_digits=all_first_digits)
-                        if not all_first_digits:
-                            choices = [v for v in choices if ((v ^ base) & ~submission_mask) == 0]
+                        for name, selected in prefixes.items():
+                            unmasked = name == 'all-first-digits'
+                            versions = versions_at(base, selected, depth, all_first_digits=unmasked)
+                            candidates[name] = (versions if unmasked else
+                                                [v for v in versions if ((v ^ base) & ~submission_mask) == 0])
+                        choices = sorted({v for versions in candidates.values() for v in versions})
+                    memberships = {v: [] for v in choices}
+                    for name, versions in candidates.items():
+                        for v in versions:
+                            memberships[v].append(name)
                     if len(choices) == 1 and not exhaustive:
                         continue
                     scores = {v: dict(version=v, hits=0, minima=[], batches=0) for v in choices}
@@ -109,7 +125,9 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class, *, all_f
                         if exhaustive:
                             record('suffix_plan', parent=parent, merkle_root=header.root[::-1].hex(),
                                    timestamp=timestamp, versions=[f'{v:08x}' for v in choices],
-                                   nonces_per_version=UINT32, priority_versions=len(priority))
+                                   nonces_per_version=UINT32, priority_versions=len(priority),
+                                   shortlists={name: [f'{v:08x}' for v in versions]
+                                               for name, versions in candidates.items()})
                         order = choices if sample % 2 == 0 else choices[::-1]
                         for index, v in enumerate(order):
                             if monotonic() >= deadline:
@@ -155,7 +173,7 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class, *, all_f
                                 best = scan.batch_best
                                 record('digit_sweep', parent=parent, depth=depth, timestamp=timestamp,
                                        prefix=prefix.hex(), version=f'{v:08x}', nonce_start=0,
-                                       submission_eligible=can_submit,
+                                       submission_eligible=can_submit, strategies=memberships[v],
                                        nonce_stop_exclusive=stop, complete=stop == UINT32,
                                        hits=scan.logged - before,
                                        best_nonce=best[1] if best else None,
@@ -169,7 +187,8 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class, *, all_f
                         check(0, force=True)
                     if not exhaustive:
                         rounds += 1
-                        prefixes = select(scores.values())
+                        prefixes = {name: select(scores[v] for v in versions)
+                                    for name, versions in candidates.items()}
                     rows = [dict(version=f'{r["version"]:08x}', hits=r['hits'],
                                  batches=r['batches'], recorded_minima=len(r['minima']),
                                  minimum_ratio=min(r['minima']) / target if r['minima'] else None,
@@ -182,10 +201,13 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class, *, all_f
                                distinct_hashes=len(choices) * UINT32)
                         print(f'Completed suffix sweep | {len(choices)} versions', flush=True)
                         break
-                    selected = [f'{v:08x}'[:depth] for v in prefixes]
-                    record('digit_round', parent=parent, depth=depth, samples=samples,
-                           versions=rows, selected=selected)
-                    print(f'Digit {depth} | {len(choices)} versions | selected {", ".join(selected)}', flush=True)
+                    for name, selected in prefixes.items():
+                        chosen = [f'{v:08x}'[:depth] for v in selected]
+                        record('digit_round', strategy=name, parent=parent, depth=depth, samples=samples,
+                               versions=[r for r, v in zip(rows, choices) if name in memberships[v]],
+                               selected=chosen)
+                        print(f'{name} | Digit {depth} | {len(candidates[name])} versions | '
+                              f'selected {", ".join(chosen)}', flush=True)
             except StaleJob:
                 record('digit_restart', parent=parent, reason='tip_changed')
     finally:
