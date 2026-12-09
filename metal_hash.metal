@@ -164,3 +164,77 @@ kernel void scan_stitched_headers(device atomic_uint *first_hit [[buffer(0)]],
         atomic_fetch_min_explicit(first_hit, index, memory_order_relaxed);
 }
 #endif
+
+#ifdef __METAL_VERSION__
+struct NonceStats {
+    uint hash[8];
+    uint nonce_index;
+    uint hits;
+};
+
+static NonceStats empty_stats() {
+    NonceStats result;
+    for (uint i = 0; i < 8; ++i) result.hash[i] = 0xffffffff;
+    result.nonce_index = 0xffffffff;
+    result.hits = 0;
+    return result;
+}
+
+static NonceStats merge_stats(NonceStats left, NonceStats right) {
+    uint hits = left.hits + right.hits;
+    bool lower = right.nonce_index < left.nonce_index;
+    for (int i = 7; i >= 0; --i) {
+        if (right.hash[i] != left.hash[i]) {
+            lower = right.hash[i] < left.hash[i];
+            break;
+        }
+    }
+    NonceStats result = lower ? right : left;
+    result.hits = hits;
+    return result;
+}
+
+static void reduce_stats(threadgroup NonceStats *values, uint lane) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 64; stride; stride >>= 1) {
+        if (lane < stride)
+            values[lane] = merge_stats(values[lane], values[lane + stride]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void measure_nonce_groups(device NonceStats *output [[buffer(0)]],
+                                 constant uint *params [[buffer(1)]],
+                                 uint group [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup NonceStats values[128];
+    uint groups_per_batch = (params[12] + 127) / 128;
+    uint index = (group % groups_per_batch) * 128 + lane;
+    NonceStats result = empty_stats();
+    if (index < params[12]) {
+        uint job[11], digest[8];
+        for (uint i = 0; i < 11; ++i) job[i] = params[i];
+        result.nonce_index = (group / groups_per_batch) * params[12] + index;
+        digest_nonce(job, params[11] + result.nonce_index, digest);
+        for (uint i = 0; i < 8; ++i) result.hash[i] = swap_bytes(digest[i]);
+        result.hits = (result.hash[7] >> 12) == 0 ? 1 : 0;
+    }
+    values[lane] = result;
+    reduce_stats(values, lane);
+    if (lane == 0) output[group] = values[0];
+}
+
+kernel void measure_nonce_batches(device NonceStats *output [[buffer(0)]],
+                                  device const NonceStats *groups [[buffer(1)]],
+                                  constant uint &groups_per_batch [[buffer(2)]],
+                                  uint group [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup NonceStats values[128];
+    NonceStats result = empty_stats();
+    for (uint index = lane; index < groups_per_batch; index += 128)
+        result = merge_stats(result, groups[group * groups_per_batch + index]);
+    values[lane] = result;
+    reduce_stats(values, lane);
+    if (lane == 0) output[group] = values[0];
+}
+#endif

@@ -446,6 +446,8 @@ def main():
                              const="combined", help="compare both digit strategies with shared sweeps")
     digit_modes.add_argument("--digit-search-fast", dest="digit_search", action="store_const", const="fast",
                              help="start at digit two with submission-eligible version families")
+    digit_modes.add_argument("--version-first-pass", dest="digit_search", action="store_const",
+                             const="version-pass", help="rank every allowed version on five million nonces")
     parser.add_argument("--digit-timestamps", type=int, metavar="COUNT",
                         help="matched timestamps per round for --digit-search-fast (default: 2)")
     args = parser.parse_args()
@@ -485,7 +487,11 @@ def main():
                 def record(event, **fields):
                     print(json.dumps({"event": event, **fields}), file=log)
 
-            if args.digit_search:
+            if args.digit_search == "version-pass":
+                from live_version_pass import run_version_pass
+
+                run_version_pass(call, metal, payout_script, args.seconds, record)
+            elif args.digit_search:
                 from live_digits import run_digits
 
                 run_digits(call, metal, payout_script, args.seconds, record, LoggedScan,

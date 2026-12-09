@@ -3,13 +3,13 @@ from contextlib import contextmanager
 from functools import lru_cache
 import json
 from pathlib import Path
-from struct import unpack
+from struct import pack, unpack
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
 from gpu_bench import job_words, midstate_words
-from miner import HeaderStitcher, UINT32, mainnet_headers
+from miner import HeaderStitcher, UINT32, double_sha, mainnet_headers
 from native_bench import build_native
 
 ROOT = Path(__file__).resolve().parent
@@ -55,6 +55,40 @@ class MetalWorker:
         if not isinstance(hit, int) or not 0 <= hit <= count:
             raise RuntimeError("Metal worker returned an invalid hit offset")
         return hit
+
+    def measure(self, prefix, first_nonce, count, batches):
+        params = self.prepare(prefix) + [first_nonce, count, *([0] * 8)]
+        self.process.stdin.write(json.dumps({"params": params, "batches": batches}) + "\n")
+        self.process.stdin.flush()
+        records = self.read_response()["stats"]
+        if len(records) != batches:
+            raise RuntimeError("Metal worker returned the wrong batch count")
+        results = []
+        for index, record in enumerate(records):
+            if len(record) != 10:
+                raise RuntimeError("Metal worker returned invalid batch statistics")
+            *words, offset, hits = record
+            if not index * count <= offset < (index + 1) * count or not 0 <= hits <= count:
+                raise RuntimeError("Metal worker returned invalid batch coverage")
+            value = sum(word << (32 * i) for i, word in enumerate(words))
+            nonce = first_nonce + offset
+            if int.from_bytes(double_sha(prefix + pack("<I", nonce)), "little") != value:
+                raise RuntimeError("Metal minimum failed its CPU cross-check")
+            results.append((value, nonce, hits))
+        return results
+
+    def verify_measurement(self):
+        header, nonce, _ = next(iter(mainnet_headers()))
+        worker = HeaderStitcher(header)
+        size = 131
+        for start in (0, nonce - size):
+            expected = []
+            for first in (start, start + size):
+                values = [(int.from_bytes(worker.hash(n), "little"), n)
+                          for n in range(first, first + size)]
+                expected.append((*min(values), sum(value < 1 << 236 for value, _ in values)))
+            if self.measure(header.prefix(), start, size, 2) != expected:
+                raise RuntimeError("Metal batch statistics failed their CPU cross-check")
 
     def verify(self):
         for header, winner, _ in mainnet_headers():

@@ -8,6 +8,7 @@ enum ScanError: Error {
 
 struct Request: Decodable {
     let params: [UInt32]
+    let batches: Int?
 }
 
 func respond(_ message: [String: Any]) throws {
@@ -33,10 +34,72 @@ func serve() throws {
     let resultValue = result.contents().bindMemory(to: UInt32.self, capacity: 1)
     try respond(["device": device.name])
     var headers: MTLBuffer?
+    var measurement: (MTLComputePipelineState, MTLComputePipelineState)?
+    var groupBuffer: MTLBuffer?
+    var batchBuffer: MTLBuffer?
     while let line = readLine() {
         let request = try JSONDecoder().decode(Request.self, from: Data(line.utf8))
         guard request.params.count == (stitched ? 40 : 21), request.params[12] > 0 else { throw ScanError.invalidInput }
         let count = Int(request.params[12])
+        if let batches = request.batches {
+            guard !stitched, (1...5).contains(batches), count <= 1_000_000,
+                  UInt64(request.params[11]) + UInt64(count * batches) <= 1 << 32
+            else { throw ScanError.invalidInput }
+            if measurement == nil {
+                guard let groupFunction = library.makeFunction(name: "measure_nonce_groups"),
+                      let batchFunction = library.makeFunction(name: "measure_nonce_batches")
+                else { throw ScanError.allocation }
+                measurement = (try device.makeComputePipelineState(function: groupFunction),
+                               try device.makeComputePipelineState(function: batchFunction))
+            }
+            guard let (groupPipeline, batchPipeline) = measurement,
+                  groupPipeline.maxTotalThreadsPerThreadgroup >= 128,
+                  batchPipeline.maxTotalThreadsPerThreadgroup >= 128
+            else { throw ScanError.allocation }
+            var groupsPerBatch = UInt32((count + 127) / 128)
+            let wordsPerRecord = 10
+            let stride = wordsPerRecord * MemoryLayout<UInt32>.stride
+            let groupCount = Int(groupsPerBatch) * batches
+            if (groupBuffer?.length ?? 0) < groupCount * stride {
+                groupBuffer = device.makeBuffer(length: groupCount * stride, options: .storageModePrivate)
+            }
+            if (batchBuffer?.length ?? 0) < batches * stride {
+                batchBuffer = device.makeBuffer(length: batches * stride, options: .storageModeShared)
+            }
+            guard let groupBuffer, let batchBuffer, let command = queue.makeCommandBuffer(),
+                  let groupEncoder = command.makeComputeCommandEncoder()
+            else { throw ScanError.allocation }
+            let lanes = MTLSize(width: 128, height: 1, depth: 1)
+            groupEncoder.setComputePipelineState(groupPipeline)
+            groupEncoder.setBuffer(groupBuffer, offset: 0, index: 0)
+            request.params.withUnsafeBufferPointer { buffer in
+                groupEncoder.setBytes(buffer.baseAddress!, length: buffer.count * MemoryLayout<UInt32>.stride,
+                                      index: 1)
+            }
+            groupEncoder.dispatchThreadgroups(MTLSize(width: groupCount, height: 1, depth: 1),
+                                              threadsPerThreadgroup: lanes)
+            groupEncoder.endEncoding()
+            guard let batchEncoder = command.makeComputeCommandEncoder() else { throw ScanError.allocation }
+            batchEncoder.setComputePipelineState(batchPipeline)
+            batchEncoder.setBuffer(batchBuffer, offset: 0, index: 0)
+            batchEncoder.setBuffer(groupBuffer, offset: 0, index: 1)
+            batchEncoder.setBytes(&groupsPerBatch, length: MemoryLayout<UInt32>.stride, index: 2)
+            batchEncoder.dispatchThreadgroups(MTLSize(width: batches, height: 1, depth: 1),
+                                              threadsPerThreadgroup: lanes)
+            batchEncoder.endEncoding()
+            command.commit()
+            command.waitUntilCompleted()
+            if command.status != .completed {
+                throw ScanError.dispatch(command.error?.localizedDescription ?? "GPU measurement failed")
+            }
+            let words = batchBuffer.contents().bindMemory(to: UInt32.self, capacity: batches * wordsPerRecord)
+            let results = (0..<batches).map { index in
+                Array(UnsafeBufferPointer(start: words.advanced(by: index * wordsPerRecord),
+                                          count: wordsPerRecord))
+            }
+            try respond(["stats": results])
+            continue
+        }
         if stitched {
             // The complete prefix accompanies the scan parameters in this mode.
             let prefix = Array(request.params.suffix(19))
