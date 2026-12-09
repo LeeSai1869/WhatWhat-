@@ -47,7 +47,7 @@ def suffix_order(base, prefixes, protected):
     return priority, remaining
 
 
-def select(scores):
+def select(scores, *, rank_single_minimum=True):
     scores = list(scores)
 
     def minimum(row):
@@ -57,9 +57,16 @@ def select(scores):
         values = row['minima']
         return sum(values) / len(values) if len(values) == row['batches'] else float('inf')
 
-    keys = (lambda row: (-row['hits'], minimum(row)), minimum, average)
-    return list(dict.fromkeys(row['version'] for key in keys
-                              for row in sorted(scores, key=key)[:3]))
+    if rank_single_minimum:
+        keys = (lambda row: (-row['hits'], minimum(row)), minimum, average)
+        return list(dict.fromkeys(row['version'] for key in keys
+                                  for row in sorted(scores, key=key)[:3]))
+
+    by_hits = sorted(scores, key=lambda row: (-row['hits'], row['version']))[:5]
+    eligible = [row for row in scores if row['batches'] >= 2
+                and len(row['minima']) == row['batches']]
+    by_average = sorted(eligible, key=lambda row: (average(row), row['version']))[:5]
+    return list(dict.fromkeys(row['version'] for row in by_hits + by_average))
 
 
 def run_digits(call, metal, payout_script, seconds, record, scan_class, *,
@@ -197,8 +204,11 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class, *,
                         check(0, force=True)
                     if not exhaustive:
                         rounds += 1
-                        prefixes = {name: select(scores[v] for v in versions)
-                                    for name, versions in candidates.items()}
+                        prefixes = {
+                            name: select((scores[v] for v in versions),
+                                         rank_single_minimum=not start_at_second)
+                            for name, versions in candidates.items()
+                        }
                     rows = [dict(version=f'{r["version"]:08x}', hits=r['hits'],
                                  batches=r['batches'], recorded_minima=len(r['minima']),
                                  minimum_ratio=min(r['minima']) / target if r['minima'] else None,

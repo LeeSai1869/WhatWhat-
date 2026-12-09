@@ -447,7 +447,7 @@ def main():
     digit_modes.add_argument("--digit-search-fast", dest="digit_search", action="store_const", const="fast",
                              help="start at digit two with submission-eligible version families")
     parser.add_argument("--digit-timestamps", type=int, metavar="COUNT",
-                        help="matched timestamps per round for --digit-search-fast (default: 1)")
+                        help="matched timestamps per round for --digit-search-fast (default: 2)")
     args = parser.parse_args()
     timestamp_test = args.timestamp_compare or args.timestamp_window_compare
     if args.digit_timestamps is not None and (args.digit_search != "fast" or args.digit_timestamps < 1):
@@ -492,7 +492,7 @@ def main():
                            all_first_digits=args.digit_search == "all",
                            compare_strategies=args.digit_search == "combined",
                            start_at_second=args.digit_search == "fast",
-                           timestamps_per_round=(args.digit_timestamps or 1)
+                           timestamps_per_round=(args.digit_timestamps or 2)
                            if args.digit_search == "fast" else 4)
             elif timestamp_test:
                 compare_timestamps(call, metal, payout_script, args.seconds, record,
