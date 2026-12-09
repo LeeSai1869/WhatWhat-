@@ -707,3 +707,19 @@ interval summaries. Hits in the summary count matched work only. Reported
 best ratios are cumulative. Use Ctrl+C to stop and write the final summary,
 then pull and start a new log when testing a different build. A positive
 `--seconds` value sets a fixed run length.
+
+### Blind version-prefix replay
+
+```sh
+python3 version_prefix_replay.py live-solo-timestamp-batch7-20261208-210941.jsonl.gz \
+  --height 979321 --after 1796757934
+```
+
+The offline replay starts with all 65,536 combinations of version bits
+13–28. It groups candidates by the next hex digit and keeps the prefix
+with the most diagnostic hits on equal work. Ties select the lowest
+prefix. Each stage uses later recorded timestamps and their Merkle
+roots, matching those inputs and nonce ranges across its candidates.
+The replay compares the final version with the original template
+version on another set of timestamps. The low 13 bits are fixed by
+the search mask. This is a diagnostic benchmark over recorded headers.
