@@ -1,0 +1,117 @@
+"""Compare version digits on matched live jobs with rolling timestamps."""
+from dataclasses import replace
+from secrets import randbits
+from struct import pack
+from time import monotonic, sleep, time
+
+from filter_regtest import read_template
+from miner import UINT32, double_sha
+from regtest import StaleJob, prepare_template, tip_guard
+
+VERSION_MASK = 0x1fffe000
+BATCH = 1 << 25
+CUTOFF = (1 << 236) - 1
+
+
+def versions_at(base, prefixes, digit):
+    shift = (8 - digit) * 4
+    mask = (VERSION_MASK >> shift) & 15
+    return sorted({(v & ~(mask << shift)) | (choice << shift)
+                   for v in prefixes for choice in range(16) if choice & ~mask == 0}
+                  | {base})
+
+
+def select(scores):
+    def minimum(row):
+        return min(row['minima'], default=1 << 256)
+
+    def average(row):
+        values = row['minima']
+        return sum(values) / len(values) if len(values) == row['batches'] else float('inf')
+
+    keys = (lambda row: (-row['hits'], minimum(row)), minimum, average)
+    return list(dict.fromkeys(row['version'] for key in keys
+                              for row in sorted(scores, key=key)[:3]))
+
+
+def run_digits(call, metal, payout_script, seconds, record, scan_class):
+    deadline = monotonic() + seconds
+    scan = scan_class(metal, lambda *_a, **_kw: None, CUTOFF)
+    accepted = attempts = rounds = 0
+    try:
+        while monotonic() < deadline:
+            template = read_template(call)
+            parent = template['previousblockhash']
+            header, body, target = prepare_template(template, payout_script, extra_nonce=randbits(32))
+            check = tip_guard(call, parent)
+            protected = int(template.get('vbrequired', 0))
+            # Leave the template's required bits untouched even inside the rolling mask.
+            base = header.version & 0xffffffff
+            allowed = lambda value: (value & protected) == (base & protected)
+            prefixes = [base]
+            last_ts = header.timestamp - 1
+            record('digit_job', parent=parent, height=template['height'],
+                   merkle_root=header.root[::-1].hex(), base_version=f'{base:08x}')
+            try:
+                for depth in range(1, 5):
+                    choices = [v for v in versions_at(base, prefixes, depth) if allowed(v)]
+                    if len(choices) == 1:
+                        continue
+                    scores = {v: dict(version=v, hits=0, minima=[], batches=0) for v in choices}
+                    samples = []
+                    for sample in range(4):
+                        check(0, force=True)
+                        if monotonic() >= deadline:
+                            return
+                        timestamp = max(header.timestamp, int(time()))
+                        while timestamp <= last_ts and monotonic() < deadline:
+                            sleep(0.1)
+                            timestamp = max(header.timestamp, int(time()))
+                        last_ts = timestamp
+                        first = randbits(7) * BATCH
+                        samples.append(dict(timestamp=timestamp, nonce_start=first, nonce_count=BATCH))
+                        order = choices if sample % 2 == 0 else choices[::-1]
+                        for v in order:
+                            if monotonic() >= deadline:
+                                return
+                            check(0)
+                            candidate = replace(header, timestamp=timestamp, version=v)
+                            prefix = candidate.prefix()
+                            scan.batch_best = None
+                            before = scan.logged
+                            hit = scan.scan(prefix, first, BATCH, target.to_bytes(32, 'little'))
+                            attempts += hit or BATCH
+                            row = scores[v]
+                            row['batches'] += 1
+                            row['hits'] += scan.logged - before
+                            if scan.batch_best:
+                                row['minima'].append(scan.batch_best[0])
+                            if hit:
+                                check(0, force=True)
+                                block = prefix + pack('<I', first + hit - 1) + body
+                                response = call('submitblock', stdin=block.hex() + '\n')
+                                if response not in ('', 'null'):
+                                    if call('getbestblockhash') != parent:
+                                        raise StaleJob(0)
+                                    raise RuntimeError(f'Bitcoin Core rejected digit candidate: {response}')
+                                accepted += 1
+                                record('accepted', parent=parent, hash=double_sha(block[:80])[::-1].hex())
+                                raise StaleJob(0)
+                        check(0, force=True)
+                    rounds += 1
+                    prefixes = select(scores.values())
+                    rows = [dict(version=f'{r["version"]:08x}', hits=r['hits'],
+                                 batches=r['batches'], sampled_minima=len(r['minima']),
+                                 minimum_ratio=min(r['minima']) / target if r['minima'] else None,
+                                 average_ratio=sum(r['minima']) / (4 * target)
+                                 if len(r['minima']) == 4 else None)
+                            for r in scores.values()]
+                    selected = [f'{v:08x}'[:depth] for v in prefixes]
+                    record('digit_round', parent=parent, depth=depth, samples=samples,
+                           versions=rows, selected=selected)
+                    print(f'Digit {depth} | {len(choices)} versions | selected {", ".join(selected)}', flush=True)
+            except StaleJob:
+                record('digit_restart', parent=parent, reason='tip_changed')
+    finally:
+        record('summary', mode='digits', distinct_hashes=attempts, completed_rounds=rounds,
+               accepted_blocks=accepted)
