@@ -447,10 +447,14 @@ def main():
     digit_modes.add_argument("--digit-search-fast", dest="digit_search", action="store_const", const="fast",
                              help="start at digit two with submission-eligible version families")
     digit_modes.add_argument("--version-first-pass", dest="digit_search", action="store_const",
-                             const="version-pass", help="rank every allowed version on five million nonces")
+                             const="version-pass", help="rank every allowed version before sweeping finalists")
     parser.add_argument("--digit-timestamps", type=int, metavar="COUNT",
                         help="matched timestamps per round for --digit-search-fast (default: 2)")
+    parser.add_argument("--version-probe-nonces", type=int, metavar="COUNT",
+                        help="first-pass nonces per version (default: 5,000,000)")
     args = parser.parse_args()
+    if args.version_probe_nonces is not None and args.digit_search != "version-pass":
+        parser.error("--version-probe-nonces requires --version-first-pass")
     timestamp_test = args.timestamp_compare or args.timestamp_window_compare
     if args.digit_timestamps is not None and (args.digit_search != "fast" or args.digit_timestamps < 1):
         parser.error("--digit-timestamps requires --digit-search-fast and a positive count")
@@ -488,9 +492,12 @@ def main():
                     print(json.dumps({"event": event, **fields}), file=log)
 
             if args.digit_search == "version-pass":
-                from live_version_pass import run_version_pass
+                from live_version_pass import DEFAULT_FIRST_NONCES, run_version_pass
 
-                run_version_pass(call, metal, payout_script, args.seconds, record)
+                first_nonces = (DEFAULT_FIRST_NONCES if args.version_probe_nonces is None
+                                else args.version_probe_nonces)
+                run_version_pass(call, metal, payout_script, args.seconds, record,
+                                 first_nonces=first_nonces)
             elif args.digit_search:
                 from live_digits import run_digits
 

@@ -11,6 +11,7 @@ from regtest import StaleJob, prepare_template, tip_guard
 
 BATCH_SIZE = 1_000_000
 FIRST_BATCHES = 5
+DEFAULT_FIRST_NONCES = BATCH_SIZE * FIRST_BATCHES
 
 
 def shortlist(scores):
@@ -23,10 +24,13 @@ def shortlist(scores):
                               for row in sorted(scores, key=key)[:5]))
 
 
-def run_version_pass(call, metal, payout_script, seconds, record):
+def run_version_pass(call, metal, payout_script, seconds, record, *,
+                     first_nonces=DEFAULT_FIRST_NONCES):
     started = monotonic()
     deadline = started + seconds if seconds else float('inf')
-    first_stop = FIRST_BATCHES * BATCH_SIZE
+    if not FIRST_BATCHES <= first_nonces <= DEFAULT_FIRST_NONCES or first_nonces % FIRST_BATCHES:
+        raise ValueError("First-pass nonces must be a multiple of 5 between 5 and 5,000,000")
+    first_batch_size = first_nonces // FIRST_BATCHES
     attempts = accepted = first_passes = finished = 0
     metal.verify_measurement()
     try:
@@ -44,7 +48,7 @@ def run_version_pass(call, metal, payout_script, seconds, record):
             record('version_job', parent=parent, height=template['height'],
                    merkle_root=header.root[::-1].hex(), timestamp=header.timestamp,
                    bits=f'{header.bits:08x}', versions=len(versions),
-                   nonces_per_version=first_stop, diagnostic_zero_bits=20)
+                   nonces_per_version=first_nonces, diagnostic_zero_bits=20)
             scores = []
             job_started = monotonic()
 
@@ -77,7 +81,7 @@ def run_version_pass(call, metal, payout_script, seconds, record):
                 for index, version in enumerate(versions, 1):
                     if monotonic() >= deadline:
                         return
-                    results = measure(version, 0, BATCH_SIZE, FIRST_BATCHES)
+                    results = measure(version, 0, first_batch_size, FIRST_BATCHES)
                     scores.append(dict(version=version, hits=sum(row[2] for row in results),
                                        minimum=min(row[0] for row in results),
                                        sum_minima=sum(row[0] for row in results)))
@@ -87,11 +91,11 @@ def run_version_pass(call, metal, payout_script, seconds, record):
                 first_passes += 1
                 finalists = shortlist(scores)
                 record('version_finalists', parent=parent, timestamp=header.timestamp,
-                       versions=[f'{v:08x}' for v in finalists], nonce_start=first_stop,
+                       versions=[f'{v:08x}' for v in finalists], nonce_start=first_nonces,
                        first_pass_seconds=monotonic() - job_started)
                 print(f'First pass complete | finishing {len(finalists)} finalists', flush=True)
                 for version in finalists:
-                    start = first_stop
+                    start = first_nonces
                     while start < UINT32:
                         if monotonic() >= deadline:
                             return
