@@ -1,5 +1,6 @@
 """Compare version digits on matched live jobs with rolling timestamps."""
 from dataclasses import replace
+from itertools import zip_longest
 from secrets import randbits
 from struct import pack
 from time import monotonic, sleep, time
@@ -69,6 +70,44 @@ def select(scores, *, rank_single_minimum=True):
     return list(dict.fromkeys(row['version'] for row in by_hits + by_average))
 
 
+def fallback_branches(scores, advanced):
+    """Take one unused digit-two branch from each category in turn."""
+    unused = {row['version'] >> 24 for row in scores} - {v >> 24 for v in advanced}
+    keys = (
+        lambda row: (-row['hits'], row['version']),
+        lambda row: (min(row['minima'], default=1 << 256), row['version']),
+        lambda row: (sum(row['minima']) / len(row['minima'])
+                     if row['minima'] and len(row['minima']) == row['batches'] else float('inf'),
+                     row['version']),
+    )
+    rankings = [iter(row['version'] >> 24 for row in sorted(scores, key=key)) for key in keys]
+    groups = []
+    while unused:
+        group = []
+        for ranking in rankings:
+            branch = next((item for item in ranking if item in unused), None)
+            if branch is not None:
+                group.append(branch)
+                unused.remove(branch)
+        groups.append(group)
+    return groups
+
+
+def prioritize_fallback(remaining, branch_groups):
+    by_branch = {}
+    for version in remaining:
+        by_branch.setdefault(version >> 24, []).append(version)
+    ordered = []
+    starts = {}
+    for group in branch_groups:
+        versions = [by_branch.pop(branch) for branch in group if branch in by_branch]
+        if versions:
+            starts[len(ordered)] = group
+            ordered.extend(v for rotation in zip_longest(*versions) for v in rotation if v is not None)
+    ordered.extend(v for v in remaining if v >> 24 in by_branch)
+    return ordered, starts
+
+
 def run_digits(call, metal, payout_script, seconds, record, scan_class, *,
                all_first_digits=True, compare_strategies=False, start_at_second=False,
                timestamps_per_round=4):
@@ -98,6 +137,7 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class, *,
                 seeds = [v for v in versions_at(base, [base], 1, all_first_digits=False)
                          if ((v ^ base) & ~submission_mask) == 0]
             prefixes = {name: seeds for name in strategies}
+            branches = []
             last_ts = header.timestamp - 1
             record('digit_job', strategy=strategy, parent=parent, height=template['height'],
                    merkle_root=header.root[::-1].hex(), base_version=f'{base:08x}',
@@ -107,11 +147,14 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class, *,
                 for depth in range(first_digit, 6):
                     exhaustive = depth == 5
                     candidates = {}
+                    fallback_starts = {}
                     if exhaustive:
                         for name, selected in prefixes.items():
                             candidates[name] = suffix_completions(selected, protected)
                         selected = sorted({v for values in prefixes.values() for v in values})
                         priority, remaining = suffix_order(base, selected, protected)
+                        if branches:
+                            remaining, fallback_starts = prioritize_fallback(remaining, branches)
                         choices = priority + remaining
                     else:
                         for name, selected in prefixes.items():
@@ -155,6 +198,10 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class, *,
                                        versions_remaining=len(remaining))
                                 print(f'Priority sweeps finished | {len(remaining):,} fallback versions',
                                       flush=True)
+                            if exhaustive and index - len(priority) in fallback_starts:
+                                group = fallback_starts[index - len(priority)]
+                                record('suffix_fallback_group', parent=parent, timestamp=timestamp,
+                                       prefixes=[f'{branch:02x}' for branch in group])
                             candidate = replace(header, timestamp=timestamp, version=v)
                             prefix = candidate.prefix()
                             can_submit = ((v ^ base) & ~submission_mask) == 0
@@ -209,6 +256,8 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class, *,
                                          rank_single_minimum=not start_at_second)
                             for name, versions in candidates.items()
                         }
+                        if start_at_second and depth == 2:
+                            branches = fallback_branches(list(scores.values()), prefixes[strategy])
                     rows = [dict(version=f'{r["version"]:08x}', hits=r['hits'],
                                  batches=r['batches'], recorded_minima=len(r['minima']),
                                  minimum_ratio=min(r['minima']) / target if r['minima'] else None,
