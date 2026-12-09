@@ -21,6 +21,17 @@ def versions_at(base, prefixes, digit):
                   | {base})
 
 
+def suffix_completions(prefixes, protected):
+    """Enumerate every permitted suffix for the selected four-digit prefixes."""
+    mask = VERSION_MASK & 0xffff & ~protected
+    suffixes = [0]
+    for bit in range(16):
+        if mask & (1 << bit):
+            suffixes += [value | (1 << bit) for value in suffixes]
+    return sorted({(version & ~mask) | suffix
+                   for version in prefixes for suffix in suffixes})
+
+
 def select(scores):
     def minimum(row):
         return min(row['minima'], default=1 << 256)
@@ -37,7 +48,7 @@ def select(scores):
 def run_digits(call, metal, payout_script, seconds, record, scan_class):
     deadline = monotonic() + seconds if seconds else float("inf")
     scan = scan_class(metal, lambda *_a, **_kw: None, CUTOFF)
-    accepted = attempts = rounds = 0
+    accepted = attempts = rounds = suffix_stages = 0
     try:
         while monotonic() < deadline:
             template = read_template(call)
@@ -54,13 +65,16 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
                    merkle_root=header.root[::-1].hex(), base_version=f'{base:08x}',
                    bits=f'{header.bits:08x}', nonces_per_sweep=UINT32, diagnostic_zero_bits=28)
             try:
-                for depth in range(1, 5):
-                    choices = [v for v in versions_at(base, prefixes, depth) if allowed(v)]
-                    if len(choices) == 1:
+                for depth in range(1, 6):
+                    exhaustive = depth == 5
+                    choices = (suffix_completions(prefixes, protected) if exhaustive else
+                               [v for v in versions_at(base, prefixes, depth) if allowed(v)])
+                    if len(choices) == 1 and not exhaustive:
                         continue
                     scores = {v: dict(version=v, hits=0, minima=[], batches=0) for v in choices}
                     samples = []
-                    for sample in range(4):
+                    sample_count = 1 if exhaustive else 4
+                    for sample in range(sample_count):
                         check(0, force=True)
                         if monotonic() >= deadline:
                             return
@@ -70,6 +84,10 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
                             timestamp = max(header.timestamp, int(time()))
                         last_ts = timestamp
                         samples.append(dict(timestamp=timestamp, nonce_start=0, nonce_count=UINT32))
+                        if exhaustive:
+                            record('suffix_plan', parent=parent, merkle_root=header.root[::-1].hex(),
+                                   timestamp=timestamp, versions=[f'{v:08x}' for v in choices],
+                                   nonces_per_version=UINT32)
                         order = choices if sample % 2 == 0 else choices[::-1]
                         for v in order:
                             if monotonic() >= deadline:
@@ -119,14 +137,21 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
                             if scan.batch_best:
                                 row['minima'].append(scan.batch_best[0])
                         check(0, force=True)
-                    rounds += 1
-                    prefixes = select(scores.values())
+                    if not exhaustive:
+                        rounds += 1
+                        prefixes = select(scores.values())
                     rows = [dict(version=f'{r["version"]:08x}', hits=r['hits'],
                                  batches=r['batches'], recorded_minima=len(r['minima']),
                                  minimum_ratio=min(r['minima']) / target if r['minima'] else None,
-                                 average_ratio=sum(r['minima']) / (4 * target)
-                                 if len(r['minima']) == 4 else None)
+                                 average_ratio=sum(r['minima']) / (sample_count * target)
+                                 if len(r['minima']) == sample_count else None)
                             for r in scores.values()]
+                    if exhaustive:
+                        suffix_stages += 1
+                        record('suffix_complete', parent=parent, timestamp=timestamp, versions=rows,
+                               distinct_hashes=len(choices) * UINT32)
+                        print(f'Completed suffix sweep | {len(choices)} versions', flush=True)
+                        break
                     selected = [f'{v:08x}'[:depth] for v in prefixes]
                     record('digit_round', parent=parent, depth=depth, samples=samples,
                            versions=rows, selected=selected)
@@ -135,4 +160,4 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
                 record('digit_restart', parent=parent, reason='tip_changed')
     finally:
         record('summary', mode='digits', distinct_hashes=attempts, completed_rounds=rounds,
-               accepted_blocks=accepted)
+               completed_suffix_stages=suffix_stages, accepted_blocks=accepted)
