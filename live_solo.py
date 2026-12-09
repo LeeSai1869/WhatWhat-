@@ -10,7 +10,7 @@ from secrets import randbits
 from struct import pack
 import sqlite3
 import subprocess
-from time import monotonic
+from time import monotonic, time
 
 from adaptive_search import FIELDS, PairHistory, candidates, hash_candidate, search
 from filter_regtest import read_template
@@ -272,8 +272,23 @@ def mine(call, scan, metal, payout_script, seconds, record=None, log_bits=35, re
               f"{switches:,} observed tip changes | {accepted:,} accepted blocks", flush=True)
 
 
+WINDOW_LADDER = (1, 900, 1800, 2700, 4500, 5400, 6300, 7200)
+
+
+def window_timestamps(header, minimum, now, step):
+    """Match wall-clock time to a distinct valid ladder point within the experiment."""
+    median_time = minimum - 1
+    if not minimum <= now <= median_time + 3600:
+        return header.timestamp, None
+    for index in range(len(WINDOW_LADDER)):
+        candidate = median_time + WINDOW_LADDER[(step + index) % len(WINDOW_LADDER)]
+        if candidate != now and minimum <= candidate <= now + 7200:
+            return now, candidate
+    return now, None
+
+
 def compare_timestamps(call, metal, payout_script, seconds, record, log_bits, report_seconds,
-                       batch_count=1 << 26):
+                       batch_count=1 << 26, *, window=False):
     """Run matched GPU sweeps with a timestamp taken from a low hash on this tip."""
     threshold = (1 << (256 - log_bits)) - 1
     scanner = LoggedScan(metal, lambda *_args, **_fields: None, threshold)
@@ -283,11 +298,13 @@ def compare_timestamps(call, metal, payout_script, seconds, record, log_bits, re
     parent = anchor = template = check = None
     extra_nonce = randbits(32)
     attempts = accepted = tip_changes = pairs = 0
-    hits = {"current": 0, "locked": 0}
-    matched_best = {"current": None, "locked": None}
+    comparison = "ladder" if window else "locked"
+    hits = {"current": 0, comparison: 0}
+    matched_best = dict.fromkeys(hits)
+    window_counts = {"inside": 0, "outside": 0}
     last_attempts = last_pairs = 0
     last_hits = hits.copy()
-    record("start", mode="timestamp_comparison", seconds=seconds, log_zero_bits=log_bits,
+    record("start", mode="timestamp_window" if window else "timestamp_comparison", seconds=seconds, log_zero_bits=log_bits,
            report_seconds=report_seconds, nonces_per_arm=batch_count)
 
     def report(event, now):
@@ -297,9 +314,10 @@ def compare_timestamps(call, metal, payout_script, seconds, record, log_bits, re
                distinct_hashes=attempts if event == "summary" else attempts - last_attempts,
                pairs=pairs if event == "summary" else completed,
                hits=hits if event == "summary" else {arm: hits[arm] - last_hits[arm] for arm in hits},
-               best_hash_to_target=matched_best, accepted_blocks=accepted, tip_changes=tip_changes)
+               best_hash_to_target=matched_best, accepted_blocks=accepted, tip_changes=tip_changes,
+               **({"window": window_counts.copy()} if window else {}))
         print(f"{event.capitalize()}: {pairs:,} matched pairs | current {hits['current']:,} hits | "
-              f"locked {hits['locked']:,} hits | {attempts / max(now - started, 1e-6):,.0f} hashes/s",
+              f"{comparison} {hits[comparison]:,} hits | {attempts / max(now - started, 1e-6):,.0f} hashes/s",
               flush=True)
 
     try:
@@ -324,10 +342,18 @@ def compare_timestamps(call, metal, payout_script, seconds, record, log_bits, re
                 header, body, target = prepare_template(
                     template, payout_script, path_cache=cache, extra_nonce=extra_nonce)
                 extra_nonce = (extra_nonce + 1) % UINT32
-                paired = anchor is not None and anchor != header.timestamp
+                if window:
+                    wall_clock = int(time())
+                    current, alternative = window_timestamps(header, template["mintime"], wall_clock, pairs)
+                    inside = template["mintime"] <= wall_clock < template["mintime"] + 3600
+                    window_counts["inside" if inside else "outside"] += 1
+                    header = replace(header, timestamp=current)
+                else:
+                    alternative = anchor
+                paired = alternative is not None and alternative != header.timestamp
                 arms = [("current", header)]
                 if paired:
-                    arms.append(("locked", replace(header, timestamp=anchor)))
+                    arms.append((comparison, replace(header, timestamp=alternative)))
                     if pairs % 2:
                         arms.reverse()
                 results = {}
@@ -341,8 +367,8 @@ def compare_timestamps(call, metal, payout_script, seconds, record, log_bits, re
                         before = scanner.logged
                         prefix = candidate.prefix()
                         hit = scanner.scan(prefix, 0, batch_count, target.to_bytes(32, "little"))
-                        attempts += batch_count
-                        result = {"hashes": batch_count, "hits": scanner.logged - before,
+                        attempts += hit or batch_count
+                        result = {"hashes": hit or batch_count, "hits": scanner.logged - before,
                                   "timestamp": candidate.timestamp}
                         if scanner.batch_best is not None:
                             value, nonce = scanner.batch_best
@@ -375,10 +401,11 @@ def compare_timestamps(call, metal, payout_script, seconds, record, log_bits, re
                             matched_best[arm] = value
                     record("timestamp_pair", parent=parent, height=height,
                            merkle_root=header.root[::-1].hex(), version=header.version,
-                           bits=f"{header.bits:08x}", nonce_start=0, **results)
+                           bits=f"{header.bits:08x}", nonce_start=0,
+                           **({"median_time": template["mintime"] - 1} if window else {}), **results)
                 elif results:
                     record("unpaired", parent=parent, **results)
-                    if anchor is None and "best_hash" in results["current"] and template is not None:
+                    if not window and anchor is None and "best_hash" in results["current"] and template is not None:
                         anchor = header.timestamp
                         record("anchor", parent=parent, timestamp=anchor, **{
                             key: results["current"][key] for key in ("best_hash", "nonce", "best_hash_to_target")
@@ -405,8 +432,11 @@ def main():
     parser.add_argument("--log-bits", type=int, help="leading zero bits required for a logged hash")
     parser.add_argument("--report-seconds", type=int, help="seconds between progress summaries")
     parser.add_argument("--adaptive", action="store_true", help="probe four header fields after a new low for the current tip")
-    parser.add_argument("--timestamp-compare", action="store_true",
+    timestamp_modes = parser.add_mutually_exclusive_group()
+    timestamp_modes.add_argument("--timestamp-compare", action="store_true",
                         help="compare a locked record timestamp against the current template on the GPU")
+    timestamp_modes.add_argument("--timestamp-window-compare", action="store_true",
+                                 help="compare the mining clock within 60 minutes above MTP to a timestamp ladder")
     digit_modes = parser.add_mutually_exclusive_group()
     digit_modes.add_argument("--digit-search", dest="digit_search", action="store_const", const="all",
                              help="start with all 16 first digits")
@@ -415,18 +445,19 @@ def main():
     digit_modes.add_argument("--digit-search-combined", dest="digit_search", action="store_const",
                              const="combined", help="compare both digit strategies with shared sweeps")
     args = parser.parse_args()
-    if args.digit_search and (not args.log or args.adaptive or args.timestamp_compare):
+    timestamp_test = args.timestamp_compare or args.timestamp_window_compare
+    if args.digit_search and (not args.log or args.adaptive or timestamp_test):
         parser.error("Digit search requires --log and its own session")
-    if args.timestamp_compare and (not args.log or args.adaptive):
-        parser.error("--timestamp-compare requires --log and cannot be combined with --adaptive")
-    log_bits = args.log_bits if args.log_bits is not None else (28 if args.timestamp_compare else 35)
+    if timestamp_test and (not args.log or args.adaptive):
+        parser.error("Timestamp comparison requires --log and cannot be combined with --adaptive")
+    log_bits = args.log_bits if args.log_bits is not None else (28 if timestamp_test else 35)
     if args.adaptive and not args.log:
         parser.error("--adaptive requires --log to record the experiment")
     if args.report_seconds is not None and args.report_seconds < 1:
         parser.error("--report-seconds must be positive")
     if not 24 <= log_bits <= 255:
         parser.error("--log-bits must be between 24 and 255")
-    if args.seconds < 0 or (args.seconds == 0 and not (args.timestamp_compare or args.digit_search)):
+    if args.seconds < 0 or (args.seconds == 0 and not (timestamp_test or args.digit_search)):
         parser.error("--seconds must be positive, or 0 for continuous timestamp comparison or digit search")
     try:
         call = bitcoin_cli(args.bitcoin_cli, args.datadir, args.rpc_port, chain="main")
@@ -454,9 +485,9 @@ def main():
                 run_digits(call, metal, payout_script, args.seconds, record, LoggedScan,
                            all_first_digits=args.digit_search == "all",
                            compare_strategies=args.digit_search == "combined")
-            elif args.timestamp_compare:
+            elif timestamp_test:
                 compare_timestamps(call, metal, payout_script, args.seconds, record,
-                                   log_bits, args.report_seconds or 300)
+                                   log_bits, args.report_seconds or 300, window=args.timestamp_window_compare)
             else:
                 mine(call, None, metal, payout_script, args.seconds, record, log_bits,
                      args.report_seconds or (300 if record else 5), adaptive=args.adaptive)
