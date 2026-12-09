@@ -21,15 +21,28 @@ def versions_at(base, prefixes, digit):
                   | {base})
 
 
+def version_combinations(versions, mask):
+    variations = [0]
+    while mask:
+        bit = mask & -mask
+        variations += [value | bit for value in variations]
+        mask ^= bit
+    variable_bits = variations[-1]
+    return sorted({(version & ~variable_bits) | variation
+                   for version in versions for variation in variations})
+
+
 def suffix_completions(prefixes, protected):
     """Enumerate every permitted suffix for the selected four-digit prefixes."""
-    mask = VERSION_MASK & 0xffff & ~protected
-    suffixes = [0]
-    for bit in range(16):
-        if mask & (1 << bit):
-            suffixes += [value | (1 << bit) for value in suffixes]
-    return sorted({(version & ~mask) | suffix
-                   for version in prefixes for suffix in suffixes})
+    return version_combinations(prefixes, VERSION_MASK & 0xffff & ~protected)
+
+
+def suffix_order(base, prefixes, protected):
+    shortlisted = suffix_completions(prefixes, protected)
+    priority = [version for version in shortlisted if version >> 28 in (2, 3)]
+    remaining = sorted(set(version_combinations([base], VERSION_MASK & ~protected))
+                       - set(priority))
+    return priority, remaining
 
 
 def select(scores):
@@ -67,8 +80,11 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
             try:
                 for depth in range(1, 6):
                     exhaustive = depth == 5
-                    choices = (suffix_completions(prefixes, protected) if exhaustive else
-                               [v for v in versions_at(base, prefixes, depth) if allowed(v)])
+                    if exhaustive:
+                        priority, remaining = suffix_order(base, prefixes, protected)
+                        choices = priority + remaining
+                    else:
+                        choices = [v for v in versions_at(base, prefixes, depth) if allowed(v)]
                     if len(choices) == 1 and not exhaustive:
                         continue
                     scores = {v: dict(version=v, hits=0, minima=[], batches=0) for v in choices}
@@ -87,12 +103,17 @@ def run_digits(call, metal, payout_script, seconds, record, scan_class):
                         if exhaustive:
                             record('suffix_plan', parent=parent, merkle_root=header.root[::-1].hex(),
                                    timestamp=timestamp, versions=[f'{v:08x}' for v in choices],
-                                   nonces_per_version=UINT32)
+                                   nonces_per_version=UINT32, priority_versions=len(priority))
                         order = choices if sample % 2 == 0 else choices[::-1]
-                        for v in order:
+                        for index, v in enumerate(order):
                             if monotonic() >= deadline:
                                 return
                             check(0)
+                            if exhaustive and index == len(priority) and remaining:
+                                record('suffix_fallback', parent=parent, timestamp=timestamp,
+                                       versions_remaining=len(remaining))
+                                print(f'Priority sweeps finished | {len(remaining):,} fallback versions',
+                                      flush=True)
                             candidate = replace(header, timestamp=timestamp, version=v)
                             prefix = candidate.prefix()
                             scan.batch_best = None
