@@ -17,10 +17,14 @@ from native_bench import build_native
 ROOT = Path(__file__).resolve().parent
 
 
-def job_words(prefix, midstate):
+def midstate_words(prefix, midstate):
     words = (ctypes.c_uint32 * 8)()
     midstate(prefix, words)
-    return [*words, *unpack(">III", prefix[64:])]
+    return tuple(words)
+
+
+def job_words(prefix, midstate):
+    return [*midstate_words(prefix, midstate), *unpack(">III", prefix[64:])]
 
 
 def verify_portable_kernel(directory, fixtures, midstate):

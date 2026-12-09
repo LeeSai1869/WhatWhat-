@@ -1,5 +1,6 @@
 """A persistent macOS Metal worker that returns the first hit in each range."""
 from contextlib import contextmanager
+from functools import lru_cache
 import json
 from pathlib import Path
 from struct import unpack
@@ -7,18 +8,29 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from gpu_bench import job_words
+from gpu_bench import job_words, midstate_words
 from miner import HeaderStitcher, UINT32, mainnet_headers
 from native_bench import build_native
 
 ROOT = Path(__file__).resolve().parent
 
 
+def cached_job_words(midstate):
+    @lru_cache(maxsize=256)
+    def state(first_block):
+        return midstate_words(first_block, midstate)
+
+    def prepare(prefix):
+        return [*state(prefix[:64]), *unpack(">III", prefix[64:])]
+
+    return prepare
+
+
 class MetalWorker:
     def __init__(self, process, midstate, batch_size, stitched=False):
         self.stitched = stitched
         self.process = process
-        self.midstate = midstate
+        self.prepare = lambda prefix: job_words(prefix, midstate)
         self.batch_size = batch_size
         self.prefix = None
         self.words = None
@@ -32,7 +44,7 @@ class MetalWorker:
 
     def scan(self, prefix, first_nonce, count, target):
         if prefix != self.prefix:
-            self.words = job_words(prefix, self.midstate)
+            self.words = self.prepare(prefix)
             self.prefix = prefix
         params = self.words + [first_nonce, count, *unpack("<8I", target)]
         if self.stitched:
