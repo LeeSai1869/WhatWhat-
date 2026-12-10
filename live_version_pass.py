@@ -1,5 +1,6 @@
-"""Rank every eligible full version, then finish only the finalist nonce ranges."""
+"""Rank every eligible full version, then finish nonce ranges in ranked order."""
 from dataclasses import replace
+from itertools import chain
 from secrets import randbits
 from struct import pack
 from time import monotonic
@@ -14,14 +15,30 @@ FIRST_BATCHES = 5
 DEFAULT_FIRST_NONCES = BATCH_SIZE * FIRST_BATCHES
 
 
-def shortlist(scores):
+def ranked_versions(scores):
     rankings = (
         lambda row: (-row['hits'], row['version']),
         lambda row: (row['minimum'], row['version']),
         lambda row: (row['sum_minima'], row['version']),
     )
-    return list(dict.fromkeys(row['version'] for key in rankings
-                              for row in sorted(scores, key=key)[:5]))
+    return [[row['version'] for row in sorted(scores, key=key)] for key in rankings]
+
+
+def fallback_groups(rankings, finalists):
+    used = set(finalists)
+    queues = [iter(ranking) for ranking in rankings]
+    while group := next_group(queues, used):
+        yield group
+
+
+def next_group(queues, used):
+    group = []
+    for queue in queues:
+        version = next((version for version in queue if version not in used), None)
+        if version is not None:
+            used.add(version)
+            group.append(version)
+    return group
 
 
 def run_version_pass(call, metal, payout_script, seconds, record, *,
@@ -89,24 +106,34 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
                         print(f'First pass | {index:,}/{len(versions):,} versions', flush=True)
                 check(0, force=True)
                 first_passes += 1
-                finalists = shortlist(scores)
+                rankings = ranked_versions(scores)
+                finalists = list(dict.fromkeys(v for ranking in rankings for v in ranking[:5]))
                 record('version_finalists', parent=parent, timestamp=header.timestamp,
                        versions=[f'{v:08x}' for v in finalists], nonce_start=first_nonces,
                        first_pass_seconds=monotonic() - job_started)
                 print(f'First pass complete | finishing {len(finalists)} finalists', flush=True)
-                for version in finalists:
-                    start = first_nonces
-                    while start < UINT32:
-                        if monotonic() >= deadline:
-                            return
-                        size = min(BATCH_SIZE, UINT32 - start)
-                        batches = min(FIRST_BATCHES, (UINT32 - start) // size)
-                        measure(version, start, size, batches)
-                        start += size * batches
-                    finished += 1
-                    record('version_complete', parent=parent, timestamp=header.timestamp,
-                           version=f'{version:08x}', nonces=UINT32)
-                    print(f'Full nonce range complete | {version:08x}', flush=True)
+                groups = chain((finalists,), fallback_groups(rankings, finalists))
+                for index, group in enumerate(groups):
+                    if monotonic() >= deadline:
+                        return
+                    check(0)
+                    if index:
+                        record('version_fallback_group', parent=parent, timestamp=header.timestamp,
+                               group=index, versions=[f'{v:08x}' for v in group])
+                        print(f'Ranked fallback | group {index} | {len(group)} versions', flush=True)
+                    for version in group:
+                        start = first_nonces
+                        while start < UINT32:
+                            if monotonic() >= deadline:
+                                return
+                            size = min(BATCH_SIZE, UINT32 - start)
+                            batches = min(FIRST_BATCHES, (UINT32 - start) // size)
+                            measure(version, start, size, batches)
+                            start += size * batches
+                        finished += 1
+                        record('version_complete', parent=parent, timestamp=header.timestamp,
+                               version=f'{version:08x}', nonces=UINT32)
+                        print(f'Full nonce range complete | {version:08x}', flush=True)
             except StaleJob:
                 record('version_restart', parent=parent)
     finally:
