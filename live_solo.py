@@ -448,6 +448,8 @@ def main():
                              help="start at digit two with submission-eligible version families")
     digit_modes.add_argument("--version-first-pass", dest="digit_search", action="store_const",
                              const="version-pass", help="rank every allowed version before sweeping finalists")
+    digit_modes.add_argument("--version-ranked-branches", dest="digit_search", action="store_const",
+                             const="version-branches", help="sweep ranked version branches with backtracking")
     parser.add_argument("--digit-timestamps", type=int, metavar="COUNT",
                         help="matched timestamps per round for --digit-search-fast (default: 2)")
     parser.add_argument("--version-probe-nonces", type=int, metavar="COUNT",
@@ -491,13 +493,14 @@ def main():
                 def record(event, **fields):
                     print(json.dumps({"event": event, **fields}), file=log)
 
-            if args.digit_search == "version-pass":
+            if args.digit_search in ("version-pass", "version-branches"):
                 from live_version_pass import DEFAULT_FIRST_NONCES, run_version_pass
 
                 first_nonces = (DEFAULT_FIRST_NONCES if args.version_probe_nonces is None
                                 else args.version_probe_nonces)
                 run_version_pass(call, metal, payout_script, args.seconds, record,
-                                 first_nonces=first_nonces)
+                                 first_nonces=first_nonces,
+                                 branch_search=args.digit_search == "version-branches")
             elif args.digit_search:
                 from live_digits import run_digits
 

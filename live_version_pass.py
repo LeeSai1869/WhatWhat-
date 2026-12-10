@@ -41,8 +41,42 @@ def next_group(queues, used):
     return group
 
 
+def sweep_branches(versions, sweep, report):
+    """Rank representatives and exhaust selected descendants before siblings."""
+    quotas = {2: 12, 3: 3}
+
+    def visit(depth, candidates):
+        if depth == 5:
+            for version in candidates:
+                sweep(version)
+            return
+
+        branches = {}
+        shift = (8 - depth) * 4
+        for version in candidates:
+            branches.setdefault(version >> shift, []).append(version)
+        scores = {prefix: sweep(group[0]) for prefix, group in branches.items()}
+        ranked = sorted(branches, key=lambda prefix: (*scores[prefix], prefix))
+        pending = {family: [prefix for prefix in ranked
+                            if prefix >> (4 * (depth - 1)) == family]
+                   for family in quotas}
+        while any(pending.values()):
+            selected = []
+            for family, quota in quotas.items():
+                selected.extend(pending[family][:quota])
+                del pending[family][:quota]
+            report(depth, selected)
+            visit(depth + 1, [version for prefix in selected for version in branches[prefix]])
+
+    visit(2, [version for version in versions if version >> 28 in quotas])
+
+
+class SearchDeadline(Exception):
+    pass
+
+
 def run_version_pass(call, metal, payout_script, seconds, record, *,
-                     first_nonces=DEFAULT_FIRST_NONCES):
+                     first_nonces=DEFAULT_FIRST_NONCES, branch_search=False):
     started = monotonic()
     deadline = started + seconds if seconds else float('inf')
     if not FIRST_BATCHES <= first_nonces <= DEFAULT_FIRST_NONCES or first_nonces % FIRST_BATCHES:
@@ -65,12 +99,15 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
             record('version_job', parent=parent, height=template['height'],
                    merkle_root=header.root[::-1].hex(), timestamp=header.timestamp,
                    bits=f'{header.bits:08x}', versions=len(versions),
-                   nonces_per_version=first_nonces, diagnostic_zero_bits=20)
+                   strategy='ranked-branches' if branch_search else 'version-pass',
+                   nonces_per_version=UINT32 if branch_search else first_nonces, diagnostic_zero_bits=20)
             scores = []
             job_started = monotonic()
 
             def measure(version, start, size, batches):
                 nonlocal attempts, accepted
+                if monotonic() >= deadline:
+                    raise SearchDeadline
                 check(0)
                 prefix = replace(header, version=version).prefix()
                 results = metal.measure(prefix, start, size, batches)
@@ -90,11 +127,48 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
                             raise StaleJob(0)
                         raise RuntimeError(f'Bitcoin Core rejected version pass candidate: {response}')
                     accepted += 1
-                    record('accepted', parent=parent, hash=f'{score:064x}')
+                    record('accepted', parent=parent, height=template['height'], hash=f'{score:064x}')
+                    print(f"BLOCK ACCEPTED | height {template['height']} | {score:064x}", flush=True)
                     raise StaleJob(0)
                 return results
 
+            completed = {}
+
+            def full_sweep(version, start=0):
+                nonlocal finished
+                if version in completed:
+                    return completed[version]
+                hits = 0
+                minimum = 1 << 256
+                while start < UINT32:
+                    size = min(BATCH_SIZE, UINT32 - start)
+                    batches = min(FIRST_BATCHES, (UINT32 - start) // size)
+                    results = measure(version, start, size, batches)
+                    hits += sum(row[2] for row in results)
+                    minimum = min(minimum, *(row[0] for row in results))
+                    start += size * batches
+                finished += 1
+                completed[version] = (-hits, minimum)
+                record('version_complete', parent=parent, timestamp=header.timestamp,
+                       version=f'{version:08x}', nonces=UINT32)
+                print(f'Full nonce range complete | {version:08x}', flush=True)
+                return completed[version]
+
+            def report_branches(depth, selected):
+                prefixes = [f'{prefix:0{depth}x}' for prefix in selected]
+                record('version_branch_group', parent=parent, timestamp=header.timestamp,
+                       depth=depth, selected=prefixes)
+                print(f'Digit {depth} | selected {", ".join(prefixes)}', flush=True)
+
             try:
+                if branch_search:
+                    if not any(version >> 28 in (2, 3) for version in versions):
+                        raise ValueError('Template has no eligible versions starting with 2 or 3')
+                    sweep_branches(versions, full_sweep, report_branches)
+                    record('version_branches_complete', parent=parent, timestamp=header.timestamp,
+                           versions=len(completed))
+                    continue
+
                 for index, version in enumerate(versions, 1):
                     if monotonic() >= deadline:
                         return
@@ -122,21 +196,12 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
                                group=index, versions=[f'{v:08x}' for v in group])
                         print(f'Ranked fallback | group {index} | {len(group)} versions', flush=True)
                     for version in group:
-                        start = first_nonces
-                        while start < UINT32:
-                            if monotonic() >= deadline:
-                                return
-                            size = min(BATCH_SIZE, UINT32 - start)
-                            batches = min(FIRST_BATCHES, (UINT32 - start) // size)
-                            measure(version, start, size, batches)
-                            start += size * batches
-                        finished += 1
-                        record('version_complete', parent=parent, timestamp=header.timestamp,
-                               version=f'{version:08x}', nonces=UINT32)
-                        print(f'Full nonce range complete | {version:08x}', flush=True)
+                        full_sweep(version, start=first_nonces)
+            except SearchDeadline:
+                return
             except StaleJob:
                 record('version_restart', parent=parent)
     finally:
-        record('summary', mode='version_pass', distinct_hashes=attempts, accepted_blocks=accepted,
+        record('summary', mode='ranked_branches' if branch_search else 'version_pass', distinct_hashes=attempts, accepted_blocks=accepted,
                completed_first_passes=first_passes, completed_finalists=finished,
                elapsed_seconds=monotonic() - started)
