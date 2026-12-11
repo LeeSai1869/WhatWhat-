@@ -76,7 +76,7 @@ class SearchDeadline(Exception):
 
 
 def run_version_pass(call, metal, payout_script, seconds, record, *,
-                     first_nonces=DEFAULT_FIRST_NONCES, branch_search=False, prefix_2000=False):
+                     first_nonces=DEFAULT_FIRST_NONCES, branch_search=False, prefix_2000=False, repeat_2000=False):
     started = monotonic()
     deadline = started + seconds if seconds else float('inf')
     if not FIRST_BATCHES <= first_nonces <= DEFAULT_FIRST_NONCES or first_nonces % FIRST_BATCHES:
@@ -186,6 +186,8 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
                     record('version_prefix_complete', parent=parent, last_timestamp=header.timestamp,
                            prefix='2000', versions=len(completed))
                     print(f'Prefix 2000 complete | {len(completed)} full version sweeps', flush=True)
+                    if repeat_2000:
+                        continue
                     return
                 if branch_search:
                     if not any(version >> 28 in (2, 3) for version in versions):

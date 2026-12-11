@@ -452,11 +452,15 @@ def main():
                              const="version-branches", help="sweep ranked version branches with backtracking")
     digit_modes.add_argument("--version-sweep-2000", dest="digit_search", action="store_const",
                              const="version-2000", help="fully sweep eligible versions starting with 2000")
+    parser.add_argument("--repeat-2000", action="store_true",
+                        help="repeat completed 2000 sweeps on fresh templates until the run ends")
     parser.add_argument("--digit-timestamps", type=int, metavar="COUNT",
                         help="matched timestamps per round for --digit-search-fast (default: 2)")
     parser.add_argument("--version-probe-nonces", type=int, metavar="COUNT",
                         help="first-pass nonces per version (default: 5,000,000)")
     args = parser.parse_args()
+    if args.repeat_2000 and args.digit_search != "version-2000":
+        parser.error("--repeat-2000 requires --version-sweep-2000")
     if args.version_probe_nonces is not None and args.digit_search != "version-pass":
         parser.error("--version-probe-nonces requires --version-first-pass")
     timestamp_test = args.timestamp_compare or args.timestamp_window_compare
@@ -503,7 +507,8 @@ def main():
                 run_version_pass(call, metal, payout_script, args.seconds, record,
                                  first_nonces=first_nonces,
                                  branch_search=args.digit_search == "version-branches",
-                                 prefix_2000=args.digit_search == "version-2000")
+                                 prefix_2000=args.digit_search == "version-2000",
+                                 repeat_2000=args.repeat_2000)
             elif args.digit_search:
                 from live_digits import run_digits
 
