@@ -6,21 +6,23 @@
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#f3f5fa;color:#171e32;font:16px/1.5 system-ui,sans-serif}
-main{max-width:1050px;margin:42px auto;padding:0 20px}
+main{max-width:1250px;margin:42px auto;padding:0 20px}
 h1{font-size:clamp(30px,5vw,48px);letter-spacing:-.05em;margin:0}
 h2{margin:0 0 12px;font-size:20px}
 p{margin:8px 0;color:#4b556d}
 .layout,.fields{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-.layout{margin-top:24px;align-items:start}
+.layout{grid-template-columns:minmax(0, 1.35fr) minmax(0, 1fr);margin-top:24px;align-items:start}
 section,form{background:white;border:1px solid #dce2ef;border-radius:16px;padding:22px;min-width:0}
 label{display:block;font-weight:650;font-size:14px}
 .field{grid-column:1/-1;margin:0;padding:0;border:0;min-width:0}
 .field legend{padding:0;margin-bottom:4px;font-weight:650}
-.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.pair label{font-size:12px;color:#4b556d}
-input[aria-invalid=true]{border-color:#a32626}
-input{display:block;width:100%;min-width:0;margin-top:5px;padding:10px;border:1px solid #aab6ce;border-radius:7px;font:14px ui-monospace,monospace;color:inherit}
-input:focus,button:focus-visible,summary:focus-visible{outline:3px solid #4d6df2;outline-offset:2px}
+.pair{display:grid;gap:6px}
+.pair label{display:grid;grid-template-columns:58px minmax(0,1fr);align-items:start;gap:8px;font-size:12px;color:#4b556d}
+.pair label span{padding-top:10px}
+[aria-invalid=true]{border-color:#a32626}
+input,textarea{display:block;width:100%;min-width:0;margin:0;padding:9px 10px;border:1px solid #aab6ce;border-radius:7px;font:14px ui-monospace,monospace;color:inherit}
+textarea{resize:vertical;field-sizing:content;min-height:3em;overflow-wrap:anywhere;white-space:pre-wrap}
+input:focus,textarea:focus,button:focus-visible,summary:focus-visible{outline:3px solid #4d6df2;outline-offset:2px}
 .actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:16px}
 button{padding:9px 13px;border:1px solid #aab6ce;border-radius:8px;background:white;color:inherit;font:inherit;cursor:pointer}
 button[type=submit]{background:#253caa;color:white;border-color:#253caa;font-weight:650}
@@ -129,11 +131,13 @@ const inputs = fields.map(([name, size]) => {
   get("fields").append(group);
   const [decimal, hexBox] = ["Decimal", "Hex"].map(labelText => {
     const label = document.createElement("label");
-    const input = document.createElement("input");
-    label.textContent = labelText;
+    const input = document.createElement(size === 32 ? "textarea" : "input");
+    const caption = document.createElement("span");
+    caption.textContent = labelText;
+    if (size === 32) input.rows = 3;
     input.spellcheck = false;
     input.setAttribute("autocapitalize", "off");
-    label.append(input);
+    label.append(caption, input);
     pair.append(label);
     return input;
   });
