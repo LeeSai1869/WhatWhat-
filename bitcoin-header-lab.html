@@ -14,7 +14,11 @@ p{margin:8px 0;color:#4b556d}
 .layout{margin-top:24px;align-items:start}
 section,form{background:white;border:1px solid #dce2ef;border-radius:16px;padding:22px;min-width:0}
 label{display:block;font-weight:650;font-size:14px}
-.wide{grid-column:1/-1}
+.field{grid-column:1/-1;margin:0;padding:0;border:0;min-width:0}
+.field legend{padding:0;margin-bottom:4px;font-weight:650}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.pair label{font-size:12px;color:#4b556d}
+input[aria-invalid=true]{border-color:#a32626}
 input{display:block;width:100%;min-width:0;margin-top:5px;padding:10px;border:1px solid #aab6ce;border-radius:7px;font:14px ui-monospace,monospace;color:inherit}
 input:focus,button:focus-visible,summary:focus-visible{outline:3px solid #4d6df2;outline-offset:2px}
 .actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:16px}
@@ -30,13 +34,17 @@ details{margin-top:16px}summary{cursor:pointer;font-weight:650}
 </style>
 <main>
 <h1>Bitcoin Header Lab</h1>
-<p>Enter decimal values or prefix hexadecimal values with <code>0x</code>. Inputs are never saved.</p>
+<p>Edit either box to convert between decimal and hexadecimal. Inputs are never saved.</p>
 <div class="layout">
 <form id="header-form" autocomplete="off">
 <h2>Header fields</h2>
 <div class="fields" id="fields"></div>
 <div class="actions"><button type="submit" id="calculate">Calculate hash</button><button type="button" id="example">Load example</button><button type="reset">Clear</button></div>
 <p id="error" role="alert" hidden></p>
+<details><summary>How decimal and hex convert</summary>
+<p>Hex uses powers of 16. For example, <code>2A = 2 × 16 + 10 = 42</code>. The letters A through F mean 10 through 15.</p>
+<p>To convert 42 back, divide by 16. The quotient is 2 and the remainder is 10 (A), giving <code>2A</code>. For longer numbers, repeat on the quotient and read the remainders backward.</p>
+</details>
 </form>
 <section aria-labelledby="result-title">
 <h2 id="result-title">Result</h2>
@@ -60,16 +68,18 @@ const fields = [
   ["Nonce",4,"839629076"],
 ];
 
+function parseField(entry, size, base) {
+  const text = entry.trim();
+  const digits = base === 16 ? text.replace(/^0x/i, "") : text;
+  if (!(base === 16 ? /^[\da-f]+$/i : /^\d+$/).test(digits))
+    throw new Error(base === 16 ? "Enter hexadecimal digits (0–9, A–F)." : "Enter decimal digits (0–9).");
+  const value = BigInt(base === 16 ? "0x" + digits : digits);
+  if (value >= (1n << BigInt(size * 8))) throw new Error("Value must fit in " + size * 8 + " bits.");
+  return value;
+}
+
 function encode(fields, entries) {
-  const values = fields.map(([name, size], index) => {
-    const entry = entries[index].trim();
-    if (!/^(?:[0-9]+|0x[0-9a-f]+)$/i.test(entry))
-      throw new Error(name + " needs a decimal value or 0x-prefixed hex.");
-    const value = BigInt(entry);
-    if (value >= (1n << BigInt(size * 8)))
-      throw new Error(name + " must fit in " + size * 8 + " bits.");
-    return value;
-  });
+  const values = fields.map(([, size], index) => parseField(entries[index], size, 10));
   const header = new Uint8Array(80);
   const parts = [];
   let offset = 0;
@@ -109,15 +119,47 @@ async function calculate(entries) {
 const get = id => document.getElementById(id);
 const form = get("header-form");
 const inputs = fields.map(([name, size]) => {
-  const label = document.createElement("label");
-  if (size === 32) label.className = "wide";
-  label.textContent = name;
-  const input = document.createElement("input");
-  input.spellcheck = false;
-  input.setAttribute("autocapitalize", "off");
-  label.append(input);
-  get("fields").append(label);
-  return input;
+  const group = document.createElement("fieldset");
+  const legend = document.createElement("legend");
+  const pair = document.createElement("div");
+  group.className = "field";
+  pair.className = "pair";
+  legend.textContent = name;
+  group.append(legend, pair);
+  get("fields").append(group);
+  const [decimal, hexBox] = ["Decimal", "Hex"].map(labelText => {
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    label.textContent = labelText;
+    input.spellcheck = false;
+    input.setAttribute("autocapitalize", "off");
+    label.append(input);
+    pair.append(label);
+    return input;
+  });
+
+  function show(value, except) {
+    if (except !== decimal) decimal.value = value.toString();
+    if (except !== hexBox) hexBox.value = value.toString(16).padStart(size * 2, "0");
+  }
+
+  for (const [source, other, base] of [[decimal, hexBox, 10], [hexBox, decimal, 16]]) {
+    source.addEventListener("input", () => {
+      source.setCustomValidity("");
+      other.setCustomValidity("");
+      source.removeAttribute("aria-invalid");
+      other.removeAttribute("aria-invalid");
+      other.value = "";
+      if (!source.value.trim()) return;
+      try {
+        show(parseField(source.value, size, base), source);
+      } catch (error) {
+        source.setCustomValidity(error.message);
+        source.setAttribute("aria-invalid", "true");
+      }
+    });
+  }
+  return {decimal, hexBox, show};
 });
 function pair(list, label, value) {
   const term = document.createElement("dt");
@@ -135,10 +177,18 @@ function clearResult() {
   get("status").textContent = "Calculate to see the current header’s result.";
 }
 form.addEventListener("input", clearResult);
-form.addEventListener("reset", clearResult);
-get("example").addEventListener("click", () => {
-  inputs.forEach((input, i) => { input.value = fields[i][2]; });
+form.addEventListener("reset", () => {
   clearResult();
+  for (const {decimal, hexBox} of inputs) {
+    for (const box of [decimal, hexBox]) {
+      box.setCustomValidity("");
+      box.removeAttribute("aria-invalid");
+    }
+  }
+});
+get("example").addEventListener("click", () => {
+  form.reset();
+  inputs.forEach((input, i) => { input.show(BigInt(fields[i][2])); });
   form.requestSubmit();
 });
 form.addEventListener("submit", async event => {
@@ -148,7 +198,7 @@ form.addEventListener("submit", async event => {
   get("calculate").disabled = true;
   try {
     if (!globalThis.crypto?.subtle) throw new Error("Open this HTML file in a current browser with Web Crypto enabled.");
-    const r = await calculate(inputs.map(input => input.value));
+    const r = await calculate(inputs.map(input => input.decimal.value));
     if (request !== revision) return;
     const output = get("output"), steps = get("steps");
     output.replaceChildren();
@@ -161,6 +211,17 @@ form.addEventListener("submit", async event => {
     if (r.target !== null) {
       pair(output, "Target · decimal", r.target.toString());
       pair(output, "Target · hex", r.target.toString(16).padStart(64, "0"));
+    }
+    const versionHex = r.values[0].toString(16).padStart(8, "0");
+    const terms = Array.from(versionHex, (digit, i) =>
+      parseInt(digit, 16) + " × 16^" + (7 - i));
+    pair(steps, "Version conversion · hex to decimal",
+      terms.join(" + ") + " = " + r.values[0].toString());
+    if (r.target !== null) {
+      const bits = r.values[4];
+      pair(steps, "Target formula",
+        (bits & 0x7fffffn) + " × 256^(" + ((bits >> 24n) - 3n) + ") = " + r.target);
+      pair(steps, "Score formula", r.hash + " ÷ " + r.target);
     }
     pair(steps, "Serialized header · 80 bytes in hex", hex(r.header));
     pair(steps, "First SHA-256 · header bytes", hex(r.first));
