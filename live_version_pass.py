@@ -3,7 +3,7 @@ from dataclasses import replace
 from itertools import chain
 from secrets import randbits
 from struct import pack
-from time import monotonic
+from time import monotonic, time
 
 from filter_regtest import read_template
 from live_digits import VERSION_MASK, version_combinations
@@ -168,10 +168,22 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
 
             try:
                 if prefix_2000:
+                    minimum_time = template['mintime']
+                    median_time_past = minimum_time - 1
                     for version in versions:
+                        clock_time = int(time())
+                        timestamp = max(clock_time, minimum_time)
+                        header = replace(header, timestamp=timestamp)
+                        offset = timestamp - median_time_past
+                        record('version_sweep_start', parent=parent, version=f'{version:08x}',
+                               timestamp=timestamp, clock_time=clock_time,
+                               median_time_past=median_time_past, seconds_above_mtp=offset,
+                               seconds_from_55_minutes=offset - 55 * 60)
+                        print(f'2000 sweep | {version:08x} | timestamp {timestamp} | '
+                              f'MTP +{offset}s', flush=True)
                         full_sweep(version)
                     check(0, force=True)
-                    record('version_prefix_complete', parent=parent, timestamp=header.timestamp,
+                    record('version_prefix_complete', parent=parent, last_timestamp=header.timestamp,
                            prefix='2000', versions=len(completed))
                     print(f'Prefix 2000 complete | {len(completed)} full version sweeps', flush=True)
                     return
