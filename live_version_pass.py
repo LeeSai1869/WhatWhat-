@@ -76,13 +76,15 @@ class SearchDeadline(Exception):
 
 
 def run_version_pass(call, metal, payout_script, seconds, record, *,
-                     first_nonces=DEFAULT_FIRST_NONCES, branch_search=False):
+                     first_nonces=DEFAULT_FIRST_NONCES, branch_search=False, prefix_2000=False):
     started = monotonic()
     deadline = started + seconds if seconds else float('inf')
     if not FIRST_BATCHES <= first_nonces <= DEFAULT_FIRST_NONCES or first_nonces % FIRST_BATCHES:
         raise ValueError("First-pass nonces must be a multiple of 5 between 5 and 5,000,000")
     first_batch_size = first_nonces // FIRST_BATCHES
     attempts = accepted = first_passes = finished = 0
+    strategy = ('prefix-2000' if prefix_2000 else
+                'ranked-branches' if branch_search else 'version-pass')
     metal.verify_measurement()
     try:
         while monotonic() < deadline:
@@ -92,6 +94,10 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
             check = tip_guard(call, parent)
             protected = int(template.get('vbrequired', 0))
             versions = version_combinations([header.version & 0xffffffff], VERSION_MASK & ~protected)
+            if prefix_2000:
+                versions = [version for version in versions if version >> 16 == 0x2000]
+                if not versions:
+                    raise ValueError('Template has no eligible versions starting with 2000')
             # Interleave the two families when both are available.
             if versions[0] >> 28 != versions[-1] >> 28:
                 middle = len(versions) // 2
@@ -99,8 +105,8 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
             record('version_job', parent=parent, height=template['height'],
                    merkle_root=header.root[::-1].hex(), timestamp=header.timestamp,
                    bits=f'{header.bits:08x}', versions=len(versions),
-                   strategy='ranked-branches' if branch_search else 'version-pass',
-                   nonces_per_version=UINT32 if branch_search else first_nonces, diagnostic_zero_bits=20)
+                   strategy=strategy,
+                   nonces_per_version=UINT32 if branch_search or prefix_2000 else first_nonces, diagnostic_zero_bits=20)
             scores = []
             job_started = monotonic()
 
@@ -161,6 +167,14 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
                 print(f'Digit {depth} | selected {", ".join(prefixes)}', flush=True)
 
             try:
+                if prefix_2000:
+                    for version in versions:
+                        full_sweep(version)
+                    check(0, force=True)
+                    record('version_prefix_complete', parent=parent, timestamp=header.timestamp,
+                           prefix='2000', versions=len(completed))
+                    print(f'Prefix 2000 complete | {len(completed)} full version sweeps', flush=True)
+                    return
                 if branch_search:
                     if not any(version >> 28 in (2, 3) for version in versions):
                         raise ValueError('Template has no eligible versions starting with 2 or 3')
@@ -202,6 +216,6 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
             except StaleJob:
                 record('version_restart', parent=parent)
     finally:
-        record('summary', mode='ranked_branches' if branch_search else 'version_pass', distinct_hashes=attempts, accepted_blocks=accepted,
+        record('summary', mode=strategy.replace('-', '_'), distinct_hashes=attempts, accepted_blocks=accepted,
                completed_first_passes=first_passes, completed_finalists=finished,
                elapsed_seconds=monotonic() - started)
