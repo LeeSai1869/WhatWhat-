@@ -5,44 +5,46 @@
 <title>Bitcoin Header Lab</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;background:#f3f5fa;color:#171e32;font:16px/1.5 system-ui,sans-serif}
-main{max-width:1250px;margin:42px auto;padding:0 20px}
-h1{font-size:clamp(30px,5vw,48px);letter-spacing:-.05em;margin:0}
+body{margin:0;background:#f3f5fa;color:#171e32;font:14px/1.4 system-ui,sans-serif}
+main{max-width:1250px;margin:12px auto;padding:0 20px}
+h1{font-size:22px;letter-spacing:-.05em;margin:0}
 h2{margin:0 0 12px;font-size:20px}
 p{margin:8px 0;color:#4b556d}
-.layout,.fields{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-.layout{grid-template-columns:minmax(0, 1.35fr) minmax(0, 1fr);margin-top:24px;align-items:start}
-section,form{background:white;border:1px solid #dce2ef;border-radius:16px;padding:22px;min-width:0}
+.layout,.fields{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.layout{grid-template-columns:minmax(0, 1.35fr) minmax(0, 1fr);margin-top:10px;align-items:start}
+section,form{background:white;border:1px solid #dce2ef;border-radius:16px;padding:12px;min-width:0}
 label{display:block;font-weight:650;font-size:14px}
-.field{grid-column:1/-1;margin:0;padding:0;border:0;min-width:0}
+.field{margin:0;padding:0;border:0;min-width:0}
+.field.wide{grid-column:1/-1}
 .field legend{padding:0;margin-bottom:4px;font-weight:650}
 .pair{display:grid;gap:6px}
 .pair label{display:grid;grid-template-columns:58px minmax(0,1fr);align-items:start;gap:8px;font-size:12px;color:#4b556d}
-.pair label span{padding-top:10px}
+.pair label span{padding-top:6px}
 [aria-invalid=true]{border-color:#a32626}
-input,textarea{display:block;width:100%;min-width:0;margin:0;padding:9px 10px;border:1px solid #aab6ce;border-radius:7px;font:14px ui-monospace,monospace;color:inherit}
-textarea{resize:vertical;field-sizing:content;min-height:3em;overflow-wrap:anywhere;white-space:pre-wrap}
+input,textarea{display:block;width:100%;min-width:0;margin:0;padding:5px 8px;border:1px solid #aab6ce;border-radius:7px;font:12px ui-monospace,monospace;color:inherit}
+textarea{resize:vertical;field-sizing:content;min-height:2.4em;overflow-wrap:anywhere;white-space:pre-wrap}
 input:focus,textarea:focus,button:focus-visible,summary:focus-visible{outline:3px solid #4d6df2;outline-offset:2px}
-.actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:16px}
-button{padding:9px 13px;border:1px solid #aab6ce;border-radius:8px;background:white;color:inherit;font:inherit;cursor:pointer}
+.actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:8px}
+button{padding:6px 11px;border:1px solid #aab6ce;border-radius:8px;background:white;color:inherit;font:inherit;cursor:pointer}
 button[type=submit]{background:#253caa;color:white;border-color:#253caa;font-weight:650}
 button:disabled{opacity:.6;cursor:wait}
 #status{font-weight:650}
 #error{color:#a32626}
 dl{margin:0}dt{margin-top:12px;font-weight:650;font-size:14px}
 dd{margin:3px 0 0;padding:8px 10px;background:#f1f4fa;border-radius:6px;overflow-wrap:anywhere;font:13px/1.55 ui-monospace,monospace}
-details{margin-top:16px}summary{cursor:pointer;font-weight:650}
+details{margin-top:8px}summary{cursor:pointer;font-weight:650}
 @media(max-width:740px){.layout{grid-template-columns:1fr}main{margin-top:22px}}
 </style>
 <main>
 <h1>Bitcoin Header Lab</h1>
-<p>Edit either box to convert between decimal and hexadecimal. Inputs are never saved.</p>
+<p>Edit either box to convert between decimal and hexadecimal. Values are remembered in this browser.</p>
 <div class="layout">
 <form id="header-form" autocomplete="off">
 <h2>Header fields</h2>
 <div class="fields" id="fields"></div>
 <div class="actions"><button type="submit" id="calculate">Calculate hash</button><button type="button" id="example">Load example</button><button type="reset">Clear</button></div>
 <p id="error" role="alert" hidden></p>
+<p id="storage-status" role="status" hidden></p>
 <details><summary>How decimal and hex convert</summary>
 <p>Hex uses powers of 16. For example, <code>2A = 2 × 16 + 10 = 42</code>. The letters A through F mean 10 through 15.</p>
 <p>To convert 42 back, divide by 16. The quotient is 2 and the remainder is 10 (A), giving <code>2A</code>. For longer numbers, repeat on the quotient and read the remainders backward.</p>
@@ -120,11 +122,42 @@ async function calculate(entries) {
 
 const get = id => document.getElementById(id);
 const form = get("header-form");
-const inputs = fields.map(([name, size]) => {
+const storageKey = "bitcoin-header-lab-fields-v1";
+const savedFields = fields.map(() => "");
+function storageUnavailable() {
+  const message = get("storage-status");
+  message.textContent = "Browser storage is unavailable. Values will reset when you close the page.";
+  message.hidden = false;
+}
+try {
+  const saved = JSON.parse(localStorage.getItem(storageKey));
+  if (Array.isArray(saved) && saved.length === fields.length) {
+    saved.forEach((value, i) => {
+      if (typeof value === "string" && value) {
+        try {
+          savedFields[i] = parseField(value, fields[i][1], 10).toString();
+        } catch {
+          // Ignore a saved value that no longer fits this field.
+        }
+      }
+    });
+  }
+} catch {
+  storageUnavailable();
+}
+function remember(index, value) {
+  savedFields[index] = value;
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(savedFields));
+  } catch {
+    storageUnavailable();
+  }
+}
+const inputs = fields.map(([name, size], index) => {
   const group = document.createElement("fieldset");
   const legend = document.createElement("legend");
   const pair = document.createElement("div");
-  group.className = "field";
+  group.className = size === 32 ? "field wide" : "field";
   pair.className = "pair";
   legend.textContent = name;
   group.append(legend, pair);
@@ -134,7 +167,7 @@ const inputs = fields.map(([name, size]) => {
     const input = document.createElement(size === 32 ? "textarea" : "input");
     const caption = document.createElement("span");
     caption.textContent = labelText;
-    if (size === 32) input.rows = 3;
+    if (size === 32) input.rows = 2;
     input.spellcheck = false;
     input.setAttribute("autocapitalize", "off");
     label.append(caption, input);
@@ -154,15 +187,21 @@ const inputs = fields.map(([name, size]) => {
       source.removeAttribute("aria-invalid");
       other.removeAttribute("aria-invalid");
       other.value = "";
-      if (!source.value.trim()) return;
+      if (!source.value.trim()) {
+        remember(index, "");
+        return;
+      }
       try {
-        show(parseField(source.value, size, base), source);
+        const value = parseField(source.value, size, base);
+        show(value, source);
+        remember(index, value.toString());
       } catch (error) {
         source.setCustomValidity(error.message);
         source.setAttribute("aria-invalid", "true");
       }
     });
   }
+  if (savedFields[index]) show(BigInt(savedFields[index]));
   return {decimal, hexBox, show};
 });
 function pair(list, label, value) {
@@ -181,7 +220,7 @@ function clearResult() {
   get("status").textContent = "Calculate to see the current header’s result.";
 }
 form.addEventListener("input", clearResult);
-form.addEventListener("reset", () => {
+function resetValidation() {
   clearResult();
   for (const {decimal, hexBox} of inputs) {
     for (const box of [decimal, hexBox]) {
@@ -189,9 +228,18 @@ form.addEventListener("reset", () => {
       box.removeAttribute("aria-invalid");
     }
   }
+}
+form.addEventListener("reset", () => {
+  resetValidation();
+  savedFields.fill("");
+  try {
+    localStorage.removeItem(storageKey);
+  } catch {
+    storageUnavailable();
+  }
 });
 get("example").addEventListener("click", () => {
-  form.reset();
+  resetValidation();
   inputs.forEach((input, i) => { input.show(BigInt(fields[i][2])); });
   form.requestSubmit();
 });
