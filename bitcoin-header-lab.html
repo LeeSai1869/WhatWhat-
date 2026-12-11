@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bitcoin Header Lab</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f3f5fa;color:#171e32;font:16px/1.5 system-ui,sans-serif}
+main{max-width:1050px;margin:42px auto;padding:0 20px}
+h1{font-size:clamp(30px,5vw,48px);letter-spacing:-.05em;margin:0}
+h2{margin:0 0 12px;font-size:20px}
+p{margin:8px 0;color:#4b556d}
+.layout,.fields{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.layout{margin-top:24px;align-items:start}
+section,form{background:white;border:1px solid #dce2ef;border-radius:16px;padding:22px;min-width:0}
+label{display:block;font-weight:650;font-size:14px}
+.wide{grid-column:1/-1}
+input{display:block;width:100%;min-width:0;margin-top:5px;padding:10px;border:1px solid #aab6ce;border-radius:7px;font:14px ui-monospace,monospace;color:inherit}
+input:focus,button:focus-visible,summary:focus-visible{outline:3px solid #4d6df2;outline-offset:2px}
+.actions{display:flex;gap:9px;flex-wrap:wrap;margin-top:16px}
+button{padding:9px 13px;border:1px solid #aab6ce;border-radius:8px;background:white;color:inherit;font:inherit;cursor:pointer}
+button[type=submit]{background:#253caa;color:white;border-color:#253caa;font-weight:650}
+button:disabled{opacity:.6;cursor:wait}
+#status{font-weight:650}
+#error{color:#a32626}
+dl{margin:0}dt{margin-top:12px;font-weight:650;font-size:14px}
+dd{margin:3px 0 0;padding:8px 10px;background:#f1f4fa;border-radius:6px;overflow-wrap:anywhere;font:13px/1.55 ui-monospace,monospace}
+details{margin-top:16px}summary{cursor:pointer;font-weight:650}
+@media(max-width:740px){.layout{grid-template-columns:1fr}main{margin-top:22px}}
+</style>
+<main>
+<h1>Bitcoin Header Lab</h1>
+<p>Enter decimal values or prefix hexadecimal values with <code>0x</code>. Inputs are never saved.</p>
+<div class="layout">
+<form id="header-form" autocomplete="off">
+<h2>Header fields</h2>
+<div class="fields" id="fields"></div>
+<div class="actions"><button type="submit" id="calculate">Calculate hash</button><button type="button" id="example">Load example</button><button type="reset">Clear</button></div>
+<p id="error" role="alert" hidden></p>
+</form>
+<section aria-labelledby="result-title">
+<h2 id="result-title">Result</h2>
+<p id="status" role="status">Enter the six fields or load an example.</p>
+<div id="result" hidden>
+<dl id="output"></dl>
+<details><summary>Header bytes and SHA-256 steps</summary><dl id="steps"></dl></details>
+</div>
+</section>
+</div>
+<noscript><p>Enable JavaScript to calculate a header hash.</p></noscript>
+</main>
+<script>
+"use strict";
+const fields = [
+  ["Version",4,"0x21400000"],
+  ["Previous block hash",32,"0x0000000000000000000093b8bc35e3b464a2fbc0e48b820aa3f6adff385a4ace"],
+  ["Merkle root",32,"0xef09098655692e44bbf36d9c77036771bfb7d3a1893d7b63cd095b0ed7f010da"],
+  ["Timestamp (Unix seconds)",4,"1796907380"],
+  ["nBits",4,"0x1701f0a3"],
+  ["Nonce",4,"839629076"],
+];
+
+function encode(fields, entries) {
+  const values = fields.map(([name, size], index) => {
+    const entry = entries[index].trim();
+    if (!/^(?:[0-9]+|0x[0-9a-f]+)$/i.test(entry))
+      throw new Error(name + " needs a decimal value or 0x-prefixed hex.");
+    const value = BigInt(entry);
+    if (value >= (1n << BigInt(size * 8)))
+      throw new Error(name + " must fit in " + size * 8 + " bits.");
+    return value;
+  });
+  const header = new Uint8Array(80);
+  const parts = [];
+  let offset = 0;
+  fields.forEach(([, size], index) => {
+    let value = values[index];
+    const bytes = new Uint8Array(size);
+    for (let i = 0; i < size; i++) {
+      bytes[i] = Number(value & 255n);
+      value >>= 8n;
+    }
+    header.set(bytes, offset);
+    offset += size;
+    parts.push(bytes);
+  });
+  return {header, values, parts};
+}
+
+function targetFromBits(bits) {
+  const exponent = bits >> 24n;
+  const coefficient = bits & 0x7fffffn;
+  const target = coefficient << (8n * (exponent - 3n));
+  return (bits & 0x800000n) || target <= 0n || target >= (1n << 256n) ? null : target;
+}
+
+const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+const digest = async bytes => new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+
+async function calculate(entries) {
+  const {header, values, parts} = encode(fields, entries);
+  const first = await digest(header);
+  const second = await digest(first);
+  const hashHex = hex(second.slice().reverse());
+  return {header, values, parts, first, second, hashHex, hash: BigInt("0x" + hashHex),
+          target: targetFromBits(values[4])};
+}
+
+const get = id => document.getElementById(id);
+const form = get("header-form");
+const inputs = fields.map(([name, size]) => {
+  const label = document.createElement("label");
+  if (size === 32) label.className = "wide";
+  label.textContent = name;
+  const input = document.createElement("input");
+  input.spellcheck = false;
+  input.setAttribute("autocapitalize", "off");
+  label.append(input);
+  get("fields").append(label);
+  return input;
+});
+function pair(list, label, value) {
+  const term = document.createElement("dt");
+  const detail = document.createElement("dd");
+  term.textContent = label;
+  detail.textContent = value;
+  list.append(term, detail);
+}
+let revision = 0;
+function clearResult() {
+  revision++;
+  get("result").hidden = true;
+  get("error").hidden = true;
+  get("calculate").disabled = false;
+  get("status").textContent = "Calculate to see the current header’s result.";
+}
+form.addEventListener("input", clearResult);
+form.addEventListener("reset", clearResult);
+get("example").addEventListener("click", () => {
+  inputs.forEach((input, i) => { input.value = fields[i][2]; });
+  clearResult();
+  form.requestSubmit();
+});
+form.addEventListener("submit", async event => {
+  event.preventDefault();
+  clearResult();
+  const request = revision;
+  get("calculate").disabled = true;
+  try {
+    if (!globalThis.crypto?.subtle) throw new Error("Open this HTML file in a current browser with Web Crypto enabled.");
+    const r = await calculate(inputs.map(input => input.value));
+    if (request !== revision) return;
+    const output = get("output"), steps = get("steps");
+    output.replaceChildren();
+    steps.replaceChildren();
+    get("status").textContent = r.target === null ? "nBits does not encode a positive 256-bit target."
+      : r.hash <= r.target ? "Hash meets the encoded target." : "Hash is above the encoded target.";
+    if (r.target !== null) pair(output, "Score (hash ÷ target, approximate)", (Number(r.hash) / Number(r.target)).toPrecision(15));
+    pair(output, "Block hash · decimal (" + r.hash.toString().length + " digits)", r.hash.toString());
+    pair(output, "Block hash · hex", r.hashHex);
+    if (r.target !== null) {
+      pair(output, "Target · decimal", r.target.toString());
+      pair(output, "Target · hex", r.target.toString(16).padStart(64, "0"));
+    }
+    pair(steps, "Serialized header · 80 bytes in hex", hex(r.header));
+    pair(steps, "First SHA-256 · header bytes", hex(r.first));
+    pair(steps, "Second SHA-256 · first digest bytes", hex(r.second));
+    fields.forEach(([name, size], i) => {
+      pair(steps, name, r.values[i].toString() + " decimal · 0x" +
+        r.values[i].toString(16).padStart(size * 2, "0") + " · " + hex(r.parts[i]) + " serialized");
+    });
+    get("result").hidden = false;
+  } catch (error) {
+    if (request !== revision) return;
+    get("error").textContent = error.message;
+    get("error").hidden = false;
+  } finally {
+    if (request === revision) get("calculate").disabled = false;
+  }
+});
+</script>
+</html>
