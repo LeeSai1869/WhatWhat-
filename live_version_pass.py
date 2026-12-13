@@ -55,16 +55,16 @@ def sweep_branches(versions, sweep, report):
         shift = (8 - depth) * 4
         for version in candidates:
             branches.setdefault(version >> shift, []).append(version)
-        scores = {prefix: sweep(group[0]) for prefix, group in branches.items()}
-        ranked = sorted(branches, key=lambda prefix: (*scores[prefix], prefix))
-        pending = {family: [prefix for prefix in ranked
+        pending = {family: [prefix for prefix in branches
                             if prefix >> (4 * (depth - 1)) == family]
                    for family in quotas}
         while any(pending.values()):
             selected = []
             for family, quota in quotas.items():
-                selected.extend(pending[family][:quota])
+                group = pending[family][:quota]
                 del pending[family][:quota]
+                scores = {prefix: sweep(branches[prefix][0]) for prefix in group}
+                selected.extend(sorted(group, key=lambda prefix: (*scores[prefix], prefix)))
             report(depth, selected)
             visit(depth + 1, [version for prefix in selected for version in branches[prefix]])
 
