@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from ctypes import create_string_buffer
+from statistics import mean
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
@@ -51,6 +52,45 @@ def sweep(header, start, count, cpu_scan, metal, workers, cpu_batch):
     return hits, perf_counter() - started
 
 
+def compare_ranked_reuse():
+    """Compare the kernels that produce the live ranked runner's batch statistics."""
+    header, nonce, block_id = mainnet_headers()[0]
+    verify_mainnet_header(header, nonce, block_id)
+    prefix = header.prefix()
+    target = target_from_bits(header.bits)
+    size, batches, waves = 1_000_000, 5, 400
+    first = 1_000_000_000
+    count = size * batches * waves
+    baseline = None
+    rates = {False: [], True: []}
+    with ExitStack() as stack:
+        workers = {reuse: stack.enter_context(open_metal_worker(size, reuse=reuse))
+                   for reuse in rates}
+        for worker in workers.values():
+            worker.verify_measurement()
+        for reuse in (False, True, True, False):
+            worker = workers[reuse]
+            records = []
+            started = perf_counter()
+            for start in range(first, first + count, size * batches):
+                records.extend(worker.measure(prefix, start, size, batches))
+            seconds = perf_counter() - started
+            if baseline is None:
+                baseline = records
+            elif records != baseline:
+                raise RuntimeError("Ranked kernel minima or diagnostic counts differ")
+            qualifying = [(value, found) for value, found, _ in records if value <= target]
+            if (int(block_id, 16), nonce) not in qualifying:
+                raise RuntimeError("Ranked kernel missed the published genesis nonce")
+            rate = count / seconds
+            rates[reuse].append(rate)
+            name = "Reuse" if reuse else "Standard"
+            print(f"{name} | {count:,} nonces in {seconds:.3f} s | {rate:,.0f} nonces/s | "
+                  f"{len(qualifying)} qualifying batch minima | published nonce {nonce:,}", flush=True)
+    faster = (mean(rates[True]) / mean(rates[False]) - 1) * 100
+    print(f"Matched minima and hit counts in all {len(baseline):,} batches. Reuse: {faster:+.2f}% throughput.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", choices=("cpu", "metal", "metal-stitched", "metal-round61", "metal-reuse", "hybrid"), default="metal")
@@ -60,7 +100,12 @@ def main():
     parser.add_argument("--height", type=int, choices=(0, 1), default=0)
     parser.add_argument("--start", type=int, default=0)
     parser.add_argument("--count", type=int)
+    parser.add_argument("--compare-ranked-reuse", action="store_true",
+                        help="compare ranked Metal batch statistics with and without reuse on a fixed fixture")
     args = parser.parse_args()
+    if args.compare_ranked_reuse:
+        compare_ranked_reuse()
+        return
     count = UINT32 - args.start if args.count is None else args.count
     if not 0 <= args.start < UINT32 or not 1 <= count <= UINT32 - args.start:
         parser.error("the range must lie within the 32-bit nonce space")
