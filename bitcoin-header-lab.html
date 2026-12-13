@@ -509,6 +509,9 @@ get("range-form").addEventListener("submit", async event => {
       const value = first + i * increment;
       entries[index] = value.toString();
       const result = await calculate(entries);
+      const valid = result.target !== null;
+      const passed = valid && result.hash <= result.target;
+      if (passed) passes++;
       const row = {
         value, valueHex: value.toString(16).padStart(fields[index][1] * 2, "0"),
         values: result.values, hash: result.hash, hashHex: result.hashHex, target: result.target,
