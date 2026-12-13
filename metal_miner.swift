@@ -19,13 +19,15 @@ func respond(_ message: [String: Any]) throws {
 
 func serve() throws {
     let arguments = CommandLine.arguments
-    guard arguments.count == 2 || (arguments.count == 3 && arguments[2] == "--stitched")
+    guard arguments.count == 2 || (arguments.count == 3 && ["--stitched", "--round61"].contains(arguments[2]))
     else { throw ScanError.invalidInput }
-    let stitched = arguments.count == 3
+    let stitched = arguments.last == "--stitched"
+    let round61 = arguments.last == "--round61"
     guard let device = MTLCreateSystemDefaultDevice() else { throw ScanError.missingDevice }
     let source = try String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8)
     let library = try device.makeLibrary(source: source, options: nil)
-    guard let function = library.makeFunction(name: stitched ? "scan_stitched_headers" : "scan_nonces"),
+    let scanKernel = stitched ? "scan_stitched_headers" : (round61 ? "scan_nonces_round61" : "scan_nonces")
+    guard let function = library.makeFunction(name: scanKernel),
           let queue = device.makeCommandQueue(),
           let result = device.makeBuffer(length: MemoryLayout<UInt32>.stride, options: .storageModeShared)
     else { throw ScanError.allocation }

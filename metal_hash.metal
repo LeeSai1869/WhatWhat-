@@ -31,7 +31,11 @@ static uint rotate_right(uint value, unsigned bits)
     return (value >> bits) | (value << (32 - bits));
 }
 
-static void compress(SHA_THREAD uint state[8], const SHA_THREAD uint words[64])
+static uint swap_bytes(uint value);
+static bool meets_target(const SHA_THREAD uint digest[8], const SHA_THREAD uint target[8]);
+
+static bool compress(SHA_THREAD uint state[8], const SHA_THREAD uint words[64],
+                     const SHA_THREAD uint *target = nullptr)
 {
     uint a = state[0], b = state[1], c = state[2], d = state[3];
     uint e = state[4], f = state[5], g = state[6], h = state[7];
@@ -39,6 +43,13 @@ static void compress(SHA_THREAD uint state[8], const SHA_THREAD uint words[64])
         uint s1 = rotate_right(e, 6) ^ rotate_right(e, 11) ^ rotate_right(e, 25);
         uint choice = (e & f) ^ (~e & g);
         uint t1 = h + s1 + choice + round_constant[i] + words[i];
+        // e from rounds 61 and 62 shifts into final words 8 and 7.
+        if (target && (i == 60 || i == 61)) {
+            uint word_index = 67 - i;
+            uint word = swap_bytes(state[word_index] + d + t1);
+            if (word != target[word_index])
+                return word < target[word_index];
+        }
         uint s0 = rotate_right(a, 2) ^ rotate_right(a, 13) ^ rotate_right(a, 22);
         uint majority = (a & b) ^ (a & c) ^ (b & c);
         h = g; g = f; f = e; e = d + t1;
@@ -46,6 +57,7 @@ static void compress(SHA_THREAD uint state[8], const SHA_THREAD uint words[64])
     }
     state[0] += a; state[1] += b; state[2] += c; state[3] += d;
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    return !target || meets_target(state, target);
 }
 
 static void expand(SHA_THREAD uint words[64])
@@ -64,7 +76,8 @@ static uint swap_bytes(uint value)
          | ((value << 8) & 0xff0000) | (value << 24);
 }
 
-static void digest_nonce(const SHA_THREAD uint job[11], uint nonce, SHA_THREAD uint digest[8])
+static bool digest_nonce(const SHA_THREAD uint job[11], uint nonce, SHA_THREAD uint digest[8],
+                         const SHA_THREAD uint *target = nullptr)
 {
     uint words[64];
     uint state[8];
@@ -92,7 +105,7 @@ static void digest_nonce(const SHA_THREAD uint job[11], uint nonce, SHA_THREAD u
     digest[2] = 0x3c6ef372; digest[3] = 0xa54ff53a;
     digest[4] = 0x510e527f; digest[5] = 0x9b05688c;
     digest[6] = 0x1f83d9ab; digest[7] = 0x5be0cd19;
-    compress(digest, words);
+    return compress(digest, words, target);
 }
 
 static void digest_stitched(const SHA_INPUT uint *midstate, const SHA_DEVICE uint *header,
@@ -145,6 +158,20 @@ kernel void scan_nonces(device atomic_uint *first_hit [[buffer(0)]],
         target[i] = params[13 + i];
     digest_nonce(job, params[11] + index, digest);
     if (meets_target(digest, target))
+        atomic_fetch_min_explicit(first_hit, index, memory_order_relaxed);
+}
+kernel void scan_nonces_round61(device atomic_uint *first_hit [[buffer(0)]],
+                                constant uint *params [[buffer(1)]],
+                                uint index [[thread_position_in_grid]])
+{
+    if (index >= params[12])
+        return;
+    uint job[11], digest[8], target[8];
+    for (uint i = 0; i < 11; ++i)
+        job[i] = params[i];
+    for (uint i = 0; i < 8; ++i)
+        target[i] = params[13 + i];
+    if (digest_nonce(job, params[11] + index, digest, target))
         atomic_fetch_min_explicit(first_hit, index, memory_order_relaxed);
 }
 // Each record is a complete 80-byte header. The first 64 bytes share the

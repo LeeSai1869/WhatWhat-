@@ -108,7 +108,9 @@ class MetalWorker:
 
 
 @contextmanager
-def open_metal_worker(batch_size, stitched=False):
+def open_metal_worker(batch_size, stitched=False, *, round61=False):
+    if stitched and round61:
+        raise ValueError("Round-61 scanning requires the nonce scan engine")
     if sys.platform != "darwin":
         raise ValueError("The Metal engines require macOS and a Metal-capable GPU")
     with TemporaryDirectory(prefix="btc-metal-miner-") as name:
@@ -118,7 +120,7 @@ def open_metal_worker(batch_size, stitched=False):
         subprocess.run(["xcrun", "swiftc", "-O", str(ROOT / "metal_miner.swift"),
                         "-o", str(executable)], check=True)
         process = subprocess.Popen(
-            [str(executable), str(ROOT / "metal_hash.metal"), *(["--stitched"] if stitched else [])],
+            [str(executable), str(ROOT / "metal_hash.metal"), *(["--stitched"] if stitched else ["--round61"] if round61 else [])],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
         try:
