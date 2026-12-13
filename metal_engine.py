@@ -26,8 +26,28 @@ def cached_job_words(midstate):
     return prepare
 
 
+def prepare_nonce_rounds(job):
+    """Run the three SHA-256 rounds before the nonce word is consumed."""
+    def rotate(value, bits):
+        return (value >> bits) | ((value << (32 - bits)) & 0xffffffff)
+
+    a, b, c, d, e, f, g, h = job[:8]
+    for word, constant in zip(job[8:11], (0x428a2f98, 0x71374491, 0xb5c0fbcf)):
+        sum1 = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)
+        choice = (e & f) ^ (~e & g)
+        t1 = h + sum1 + choice + constant + word
+        sum0 = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)
+        majority = (a & b) ^ (a & c) ^ (b & c)
+        a, b, c, d, e, f, g, h = (
+            (t1 + sum0 + majority) & 0xffffffff, a, b, c,
+            (d + t1) & 0xffffffff, e, f, g,
+        )
+    return [a, b, c, d, e, f, g, h]
+
+
 class MetalWorker:
-    def __init__(self, process, midstate, batch_size, stitched=False):
+    def __init__(self, process, midstate, batch_size, stitched=False, *, reuse=False):
+        self.reuse = reuse
         self.stitched = stitched
         self.process = process
         self.prepare = lambda prefix: job_words(prefix, midstate)
@@ -45,8 +65,10 @@ class MetalWorker:
     def scan(self, prefix, first_nonce, count, target):
         if prefix != self.prefix:
             self.words = self.prepare(prefix)
+            self.prepared = prepare_nonce_rounds(self.words) if self.reuse else []
             self.prefix = prefix
         params = self.words + [first_nonce, count, *unpack("<8I", target)]
+        params.extend(self.prepared)
         if self.stitched:
             params.extend(unpack("<19I", prefix))
         self.process.stdin.write(json.dumps({"params": params}) + "\n")
@@ -108,9 +130,11 @@ class MetalWorker:
 
 
 @contextmanager
-def open_metal_worker(batch_size, stitched=False, *, round61=False):
-    if stitched and round61:
-        raise ValueError("Round-61 scanning requires the nonce scan engine")
+def open_metal_worker(batch_size, stitched=False, *, round61=False, reuse=False):
+    if sum((stitched, round61, reuse)) > 1:
+        raise ValueError("Select only one Metal scan variant")
+    flags = [flag for enabled, flag in ((stitched, "--stitched"), (round61, "--round61"),
+                                        (reuse, "--reuse")) if enabled]
     if sys.platform != "darwin":
         raise ValueError("The Metal engines require macOS and a Metal-capable GPU")
     with TemporaryDirectory(prefix="btc-metal-miner-") as name:
@@ -120,11 +144,11 @@ def open_metal_worker(batch_size, stitched=False, *, round61=False):
         subprocess.run(["xcrun", "swiftc", "-O", str(ROOT / "metal_miner.swift"),
                         "-o", str(executable)], check=True)
         process = subprocess.Popen(
-            [str(executable), str(ROOT / "metal_hash.metal"), *(["--stitched"] if stitched else ["--round61"] if round61 else [])],
+            [str(executable), str(ROOT / "metal_hash.metal"), *flags],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
         try:
-            worker = MetalWorker(process, midstate, batch_size, stitched)
+            worker = MetalWorker(process, midstate, batch_size, stitched, reuse=reuse)
             worker.verify()
             yield worker
         finally:

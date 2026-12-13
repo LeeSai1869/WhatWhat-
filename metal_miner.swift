@@ -19,14 +19,21 @@ func respond(_ message: [String: Any]) throws {
 
 func serve() throws {
     let arguments = CommandLine.arguments
-    guard arguments.count == 2 || (arguments.count == 3 && ["--stitched", "--round61"].contains(arguments[2]))
+    guard arguments.count == 2 || (arguments.count == 3 && ["--stitched", "--round61", "--reuse"].contains(arguments[2]))
     else { throw ScanError.invalidInput }
     let stitched = arguments.last == "--stitched"
-    let round61 = arguments.last == "--round61"
+    let reuse = arguments.last == "--reuse"
     guard let device = MTLCreateSystemDefaultDevice() else { throw ScanError.missingDevice }
     let source = try String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8)
     let library = try device.makeLibrary(source: source, options: nil)
-    let scanKernel = stitched ? "scan_stitched_headers" : (round61 ? "scan_nonces_round61" : "scan_nonces")
+    let scanKernel: String
+    switch arguments.last {
+    case "--stitched": scanKernel = "scan_stitched_headers"
+    case "--round61": scanKernel = "scan_nonces_round61"
+    case "--reuse": scanKernel = "scan_nonces_reuse"
+    default: scanKernel = "scan_nonces"
+    }
+    let scanWords = stitched ? 40 : (reuse ? 29 : 21)
     guard let function = library.makeFunction(name: scanKernel),
           let queue = device.makeCommandQueue(),
           let result = device.makeBuffer(length: MemoryLayout<UInt32>.stride, options: .storageModeShared)
@@ -41,7 +48,7 @@ func serve() throws {
     var batchBuffer: MTLBuffer?
     while let line = readLine() {
         let request = try JSONDecoder().decode(Request.self, from: Data(line.utf8))
-        guard request.params.count == (stitched ? 40 : 21), request.params[12] > 0 else { throw ScanError.invalidInput }
+        guard request.params.count == (request.batches == nil ? scanWords : (stitched ? 40 : 21)), request.params[12] > 0 else { throw ScanError.invalidInput }
         let count = Int(request.params[12])
         if let batches = request.batches {
             guard !stitched, (1...5).contains(batches), count <= 1_000_000,

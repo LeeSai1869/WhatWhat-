@@ -53,7 +53,7 @@ def sweep(header, start, count, cpu_scan, metal, workers, cpu_batch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", choices=("cpu", "metal", "metal-stitched", "metal-round61", "hybrid"), default="metal")
+    parser.add_argument("--engine", choices=("cpu", "metal", "metal-stitched", "metal-round61", "metal-reuse", "hybrid"), default="metal")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--cpu-batch-size", type=int, default=32768)
     parser.add_argument("--gpu-batch-size", type=int, default=262144)
@@ -86,7 +86,7 @@ def main():
         if args.engine != "cpu":
             metal = stack.enter_context(open_metal_worker(
                 args.gpu_batch_size, stitched=args.engine == "metal-stitched",
-                round61=args.engine == "metal-round61"
+                round61=args.engine == "metal-round61", reuse=args.engine == "metal-reuse"
             ))
             print(f"GPU: {metal.device}", flush=True)
         hits, seconds = sweep(header, args.start, count, native_scan, metal,
