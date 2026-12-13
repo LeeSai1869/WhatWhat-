@@ -34,30 +34,54 @@ static uint rotate_right(uint value, unsigned bits)
 static uint swap_bytes(uint value);
 static bool meets_target(const SHA_THREAD uint digest[8], const SHA_THREAD uint target[8]);
 
-static bool compress(SHA_THREAD uint state[8], const SHA_THREAD uint words[64],
-                     const SHA_THREAD uint *target = nullptr)
+struct ShaWorking {
+    uint a, b, c, d, e, f, g, h;
+};
+
+static uint round_t1(const SHA_THREAD ShaWorking &work, uint word, uint constant_word)
 {
-    uint a = state[0], b = state[1], c = state[2], d = state[3];
-    uint e = state[4], f = state[5], g = state[6], h = state[7];
-    for (unsigned i = 0; i < 64; ++i) {
-        uint s1 = rotate_right(e, 6) ^ rotate_right(e, 11) ^ rotate_right(e, 25);
-        uint choice = (e & f) ^ (~e & g);
-        uint t1 = h + s1 + choice + round_constant[i] + words[i];
-        // e from rounds 61 and 62 shifts into final words 8 and 7.
-        if (target && (i == 60 || i == 61)) {
-            uint word_index = 67 - i;
-            uint word = swap_bytes(state[word_index] + d + t1);
-            if (word != target[word_index])
-                return word < target[word_index];
-        }
-        uint s0 = rotate_right(a, 2) ^ rotate_right(a, 13) ^ rotate_right(a, 22);
-        uint majority = (a & b) ^ (a & c) ^ (b & c);
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + s0 + majority;
+    uint s1 = rotate_right(work.e, 6) ^ rotate_right(work.e, 11) ^ rotate_right(work.e, 25);
+    uint choice = (work.e & work.f) ^ (~work.e & work.g);
+    return work.h + s1 + choice + constant_word + word;
+}
+
+static void finish_round(SHA_THREAD ShaWorking &work, uint t1)
+{
+    uint s0 = rotate_right(work.a, 2) ^ rotate_right(work.a, 13) ^ rotate_right(work.a, 22);
+    uint majority = (work.a & work.b) ^ (work.a & work.c) ^ (work.b & work.c);
+    work = ShaWorking{t1 + s0 + majority, work.a, work.b, work.c,
+                      work.d + t1, work.e, work.f, work.g};
+}
+
+template <bool Early>
+static bool compress(SHA_THREAD uint state[8], const SHA_THREAD uint words[64],
+                     const SHA_THREAD uint *target)
+{
+    ShaWorking work{state[0], state[1], state[2], state[3],
+                    state[4], state[5], state[6], state[7]};
+    for (uint i = 0; i < (Early ? 60u : 64u); ++i)
+        finish_round(work, round_t1(work, words[i], round_constant[i]));
+
+    if (Early) {
+        // The new e becomes final word 8 after round 61, and word 7 after round 62.
+        uint t1 = round_t1(work, words[60], round_constant[60]);
+        uint leading = swap_bytes(state[7] + work.d + t1);
+        if (leading != target[7])
+            return leading < target[7];
+        finish_round(work, t1);
+
+        t1 = round_t1(work, words[61], round_constant[61]);
+        uint next = swap_bytes(state[6] + work.d + t1);
+        if (next != target[6])
+            return next < target[6];
+        finish_round(work, t1);
+        for (uint i = 62; i < 64; ++i)
+            finish_round(work, round_t1(work, words[i], round_constant[i]));
     }
-    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
-    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
-    return !target || meets_target(state, target);
+
+    state[0] += work.a; state[1] += work.b; state[2] += work.c; state[3] += work.d;
+    state[4] += work.e; state[5] += work.f; state[6] += work.g; state[7] += work.h;
+    return !Early || meets_target(state, target);
 }
 
 static void expand(SHA_THREAD uint words[64])
@@ -92,7 +116,7 @@ static bool digest_nonce(const SHA_THREAD uint job[11], uint nonce, SHA_THREAD u
     words[4] = 0x80000000;
     words[15] = 640;
     expand(words);
-    compress(state, words);
+    compress<false>(state, words, nullptr);
 
     for (uint i = 0; i < 16; ++i)
         words[i] = 0;
@@ -105,7 +129,7 @@ static bool digest_nonce(const SHA_THREAD uint job[11], uint nonce, SHA_THREAD u
     digest[2] = 0x3c6ef372; digest[3] = 0xa54ff53a;
     digest[4] = 0x510e527f; digest[5] = 0x9b05688c;
     digest[6] = 0x1f83d9ab; digest[7] = 0x5be0cd19;
-    return compress(digest, words, target);
+    return target ? compress<true>(digest, words, target) : compress<false>(digest, words, nullptr);
 }
 
 static void digest_stitched(const SHA_INPUT uint *midstate, const SHA_DEVICE uint *header,
