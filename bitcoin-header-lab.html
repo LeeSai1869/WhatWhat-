@@ -36,6 +36,7 @@ dd{margin:3px 0 0;padding:8px 10px;background:#f1f4fa;border-radius:6px;overflow
 details{margin-top:8px}summary{cursor:pointer;font-weight:650}
 @media(max-width:740px){.layout{grid-template-columns:1fr}main{margin-top:22px}}
 #range-form{margin-top:12px}
+.range-controls[hidden]{display:none}
 .range-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:end}
 .range-controls label{flex:1 1 140px;min-width:0}
 .range-controls select{display:block;width:100%;padding:5px 8px;font:inherit}
@@ -83,6 +84,12 @@ details{margin-top:8px}summary{cursor:pointer;font-weight:650}
 </div>
 <p id="step-help">Step is how much to add each time. A step of 1 tests every value in the range.</p>
 <p id="range-status" role="status"></p>
+<div id="range-tools" class="range-controls" hidden>
+<label>Sort<select id="range-sort"><option value="tested">Test order</option><option value="low">Score: lowest first</option><option value="high">Score: highest first</option></select></label>
+<label>Meets target<select id="range-filter"><option value="all">All</option><option value="yes">Yes</option><option value="no">No</option><option value="invalid">Invalid target</option></select></label>
+<button type="button" id="range-export">Download Excel (.xlsx)</button>
+</div>
+<p id="range-count"></p>
 <div class="range-results" id="range-results" hidden>
 <table><thead><tr><th>Value (decimal)</th><th>Value (hex)</th><th>Hash (hex)</th><th>Hash ÷ target</th><th>Meets target</th></tr></thead>
 <tbody id="range-rows"></tbody></table>
@@ -159,6 +166,67 @@ function rangeSettings(index, start, end, step) {
   const count = (last - first) / increment + 1n;
   if (count > 10000n) throw new Error("Test up to 10,000 values per run. Narrow the range or increase the step.");
   return {first, increment, count};
+}
+
+// Excel workbooks are ZIP archives containing these Open XML parts.
+function createWorkbook(rows) {
+  const spreadsheet = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+  const rels = "http://schemas.openxmlformats.org/package/2006/relationships";
+  const office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const xmlText = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const sheetRows = rows.map((row, i) => '<row r="' + (i + 1) + '">' +
+    row.map((value, j) => {
+      const reference = String.fromCharCode(65 + j) + (i + 1);
+      return typeof value === "number" ? '<c r="' + reference + '"><v>' + value + '</v></c>' :
+        '<c r="' + reference + '" t="inlineStr"><is><t>' + xmlText(value) + '</t></is></c>';
+    }).join("") + '</row>').join("");
+  const last = String.fromCharCode(64 + rows[0].length) + rows.length;
+  const parts = [
+    ["[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'],
+    ["_rels/.rels", '<Relationships xmlns="' + rels + '"><Relationship Id="rId1" Type="' + office + '/officeDocument" Target="xl/workbook.xml"/></Relationships>'],
+    ["xl/workbook.xml", '<workbook xmlns="' + spreadsheet + '" xmlns:r="' + office + '"><sheets><sheet name="Range results" sheetId="1" r:id="rId1"/></sheets></workbook>'],
+    ["xl/_rels/workbook.xml.rels", '<Relationships xmlns="' + rels + '"><Relationship Id="rId1" Type="' + office + '/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'],
+    ["xl/worksheets/sheet1.xml", '<worksheet xmlns="' + spreadsheet + '"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetData>' + sheetRows + '</sheetData><autoFilter ref="A1:' + last + '"/></worksheet>'],
+  ];
+  return storedZip(parts);
+}
+
+function storedZip(parts) {
+  const encoder = new TextEncoder();
+  const chunks = [], directory = [];
+  let offset = 0;
+  const make = size => new DataView(new ArrayBuffer(size));
+  for (const [path, xml] of parts) {
+    const name = encoder.encode(path), data = encoder.encode(xml);
+    let crc = 0xffffffff;
+    for (const byte of data) {
+      crc ^= byte;
+      for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+    crc = (crc ^ 0xffffffff) >>> 0;
+    const local = make(30), central = make(46);
+    local.setUint32(0, 0x04034b50, true);
+    local.setUint16(4, 20, true);
+    local.setUint16(12, 33, true);
+    local.setUint32(14, crc, true);
+    local.setUint32(18, data.length, true);
+    local.setUint32(22, data.length, true);
+    local.setUint16(26, name.length, true);
+    central.setUint32(0, 0x02014b50, true);
+    central.setUint16(4, 20, true);
+    new Uint8Array(central.buffer).set(new Uint8Array(local.buffer).subarray(4), 6);
+    central.setUint32(42, offset, true);
+    chunks.push(local.buffer, name, data);
+    directory.push(central.buffer, name);
+    offset += local.byteLength + name.length + data.length;
+  }
+  const end = make(22);
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, parts.length, true);
+  end.setUint16(10, parts.length, true);
+  end.setUint32(12, directory.reduce((size, chunk) => size + chunk.byteLength, 0), true);
+  end.setUint32(16, offset, true);
+  return new Blob([...chunks, ...directory, end.buffer]);
 }
 
 const get = id => document.getElementById(id);
@@ -345,21 +413,87 @@ const rangeField = get("range-field");
 fields.forEach(([name], i) => rangeField.add(new Option(name, i)));
 rangeField.value = "5";
 
+let rangeRows = [];
+let rangeIndex = 0;
+
+function compareScores(a, b) {
+  const left = a.hash * b.target, right = b.hash * a.target;
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function visibleRangeRows() {
+  const filter = get("range-filter").value;
+  const order = get("range-sort").value;
+  const rows = rangeRows.filter(row => filter === "all" || row.outcome === filter);
+  if (order !== "tested") {
+    rows.sort((a, b) => {
+      if (a.target === null) return b.target === null ? 0 : 1;
+      if (b.target === null) return -1;
+      return compareScores(a, b) * (order === "low" ? 1 : -1);
+    });
+  }
+  return rows;
+}
+
+function renderRangeRows() {
+  const visible = visibleRangeRows();
+  const body = get("range-rows");
+  body.replaceChildren();
+  for (const result of visible) {
+    const row = body.insertRow();
+    if (result.best) row.classList.add("best");
+    for (const value of [result.value.toString(), result.valueHex, result.hashHex,
+        result.score ?? "Invalid nBits", result.outcome === "invalid" ? "—" :
+        result.outcome === "yes" ? "Yes" : "No"]) {
+      row.insertCell().textContent = value;
+    }
+  }
+  get("range-count").textContent = rangeRows.length ? "Showing " + visible.length + " of " + rangeRows.length + " results." : "";
+  get("range-export").disabled = !visible.length;
+  get("range-results").hidden = !visible.length;
+}
+
+get("range-sort").addEventListener("change", renderRangeRows);
+get("range-filter").addEventListener("change", renderRangeRows);
+get("range-export").addEventListener("click", () => {
+  const rows = visibleRangeRows();
+  if (!rows.length) return;
+  const sheet = [[
+    "Varied field", "Value decimal", "Value hex", ...fields.map(([name]) => name + " decimal"),
+    "Hash hex", "Hash decimal", "Target decimal", "Hash / target", "Meets target",
+  ], ...rows.map(row => [
+    fields[rangeIndex][0], row.value.toString(), row.valueHex, ...row.values.map(String),
+    row.hashHex, row.hash.toString(), row.target?.toString() ?? "",
+    row.score === null ? "" : Number(row.score), row.outcome === "invalid" ? "Invalid target" :
+      row.outcome === "yes" ? "Yes" : "No",
+  ])];
+  const url = URL.createObjectURL(new Blob([createWorkbook(sheet)], {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "bitcoin-header-range.xlsx";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
 let stopRange = false;
 get("range-stop").addEventListener("click", () => { stopRange = true; });
 get("range-form").addEventListener("submit", async event => {
   event.preventDefault();
   const button = get("range-run"), stop = get("range-stop");
-  const status = get("range-status"), table = get("range-results"), rows = get("range-rows");
+  const status = get("range-status");
   if (button.disabled) return;
   button.disabled = true;
   stop.hidden = false;
   stopRange = false;
-  table.hidden = true;
-  rows.replaceChildren();
+  rangeRows = [];
+  get("range-tools").hidden = true;
+  renderRangeRows();
   try {
     if (!globalThis.crypto?.subtle) throw new Error("Open this file in a browser with Web Crypto enabled.");
     const index = Number(rangeField.value);
+    rangeIndex = index;
     const {first, increment, count} = rangeSettings(index, get("range-start").value,
       get("range-end").value, get("range-step").value);
     const entries = inputs.map(input => input.decimal.value);
@@ -375,23 +509,19 @@ get("range-form").addEventListener("submit", async event => {
       const value = first + i * increment;
       entries[index] = value.toString();
       const result = await calculate(entries);
-      const row = rows.insertRow();
-      const valid = result.target !== null;
-      const passed = valid && result.hash <= result.target;
-      if (passed) passes++;
-      for (const cell of [value.toString(), value.toString(16).padStart(fields[index][1] * 2, "0"),
-          result.hashHex, valid ? (Number(result.hash) / Number(result.target)).toPrecision(15) : "Invalid nBits",
-          valid ? (passed ? "Yes" : "No") : "—"]) {
-        row.insertCell().textContent = cell;
-      }
-      if (valid && (!best || result.hash * best.target < best.hash * result.target)) {
-        if (best) best.row.classList.remove("best");
-        row.classList.add("best");
-        best = {hash: result.hash, target: result.target, row, value};
-      }
+      const row = {
+        value, valueHex: value.toString(16).padStart(fields[index][1] * 2, "0"),
+        values: result.values, hash: result.hash, hashHex: result.hashHex, target: result.target,
+        score: valid ? (Number(result.hash) / Number(result.target)).toPrecision(15) : null,
+        outcome: valid ? (passed ? "yes" : "no") : "invalid",
+      };
+      rangeRows.push(row);
+      if (valid && (!best || compareScores(row, best) < 0)) best = row;
       tested++;
     }
-    table.hidden = tested === 0;
+    if (best) best.best = true;
+    get("range-tools").hidden = tested === 0;
+    renderRangeRows();
     status.textContent = (stopRange ? "Stopped. " : "") + "Tested " + tested + " values for " +
       fields[index][0] + ". " + passes + " met the encoded target." +
       (best ? " Lowest score: " + (Number(best.hash) / Number(best.target)).toPrecision(15) +
