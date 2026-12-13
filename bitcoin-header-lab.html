@@ -16,6 +16,7 @@ section,form{background:white;border:1px solid #dce2ef;border-radius:16px;paddin
 label{display:block;font-weight:650;font-size:14px}
 .field{margin:0;padding:0;border:0;min-width:0}
 .field.wide{grid-column:1/-1}
+.field legend button{font-size:11px;padding:1px 6px;margin-left:8px}
 .field legend{padding:0;margin-bottom:4px;font-weight:650}
 .pair{display:grid;gap:6px}
 .pair label{display:grid;grid-template-columns:58px minmax(0,1fr);align-items:start;gap:8px;font-size:12px;color:#4b556d}
@@ -76,10 +77,11 @@ details{margin-top:8px}summary{cursor:pointer;font-weight:650}
 <label>Field<select id="range-field"></select></label>
 <label>Start<input id="range-start" required spellcheck="false"></label>
 <label>End (inclusive)<input id="range-end" required spellcheck="false"></label>
-<label>Step<input id="range-step" value="1" required spellcheck="false"></label>
+<label>Step<input id="range-step" value="1" required spellcheck="false" aria-describedby="step-help"></label>
 <button type="submit" id="range-run">Test range</button>
 <button type="button" id="range-stop" hidden>Stop</button>
 </div>
+<p id="step-help">Step is how much to add each time. A step of 1 tests every value in the range.</p>
 <p id="range-status" role="status"></p>
 <div class="range-results" id="range-results" hidden>
 <table><thead><tr><th>Value (decimal)</th><th>Value (hex)</th><th>Hash (hex)</th><th>Hash ÷ target</th><th>Meets target</th></tr></thead>
@@ -199,6 +201,15 @@ const inputs = fields.map(([name, size], index) => {
   group.className = size === 32 ? "field wide" : "field";
   pair.className = "pair";
   legend.textContent = name;
+  const openRange = document.createElement("button");
+  openRange.type = "button";
+  openRange.textContent = "Range";
+  openRange.setAttribute("aria-label", "Test a range for " + name);
+  openRange.addEventListener("click", () => {
+    get("range-field").value = String(index);
+    get("range-start").focus();
+  });
+  legend.append(openRange);
   group.append(legend, pair);
   get("fields").append(group);
   const [decimal, hexBox] = ["Decimal", "Hex"].map(labelText => {
