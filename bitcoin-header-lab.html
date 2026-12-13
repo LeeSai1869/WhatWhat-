@@ -448,7 +448,9 @@ function renderRangeRows() {
       row.insertCell().textContent = value;
     }
   }
-  get("range-count").textContent = rangeRows.length ? "Showing " + visible.length + " of " + rangeRows.length + " results." : "";
+  get("range-count").textContent = !rangeRows.length ? "" : !visible.length
+    ? "No rows match this filter. Select All to see the " + rangeRows.length + " results."
+    : "Showing " + visible.length + " of " + rangeRows.length + " results.";
   get("range-export").disabled = !visible.length;
   get("range-results").hidden = !visible.length;
 }
@@ -488,6 +490,7 @@ get("range-form").addEventListener("submit", async event => {
   stop.hidden = false;
   stopRange = false;
   rangeRows = [];
+  get("range-filter").value = "all";
   get("range-tools").hidden = true;
   renderRangeRows();
   try {
