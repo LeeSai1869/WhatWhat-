@@ -62,11 +62,13 @@ class MetalWorker:
             raise RuntimeError("Metal worker stopped before returning a result")
         return json.loads(response)
 
-    def scan(self, prefix, first_nonce, count, target):
+    def prepare_scan_prefix(self, prefix):
         if prefix != self.prefix:
             self.words = self.prepare(prefix)
             self.prepared = prepare_nonce_rounds(self.words) if self.reuse else []
             self.prefix = prefix
+    def scan(self, prefix, first_nonce, count, target):
+        self.prepare_scan_prefix(prefix)
         params = self.words + [first_nonce, count, *unpack("<8I", target)]
         params.extend(self.prepared)
         if self.stitched:
@@ -79,7 +81,8 @@ class MetalWorker:
         return hit
 
     def measure(self, prefix, first_nonce, count, batches):
-        params = self.prepare(prefix) + [first_nonce, count, *([0] * 8)]
+        self.prepare_scan_prefix(prefix)
+        params = self.words + [first_nonce, count, *([0] * 8), *self.prepared]
         self.process.stdin.write(json.dumps({"params": params, "batches": batches}) + "\n")
         self.process.stdin.flush()
         records = self.read_response()["stats"]

@@ -275,11 +275,9 @@ static void reduce_stats(threadgroup NonceStats *values, uint lane) {
     }
 }
 
-kernel void measure_nonce_groups(device NonceStats *output [[buffer(0)]],
-                                 constant uint *params [[buffer(1)]],
-                                 uint group [[threadgroup_position_in_grid]],
-                                 uint lane [[thread_index_in_threadgroup]]) {
-    threadgroup NonceStats values[128];
+template <bool Reuse>
+static void measure_groups(device NonceStats *output, constant uint *params,
+                           uint group, uint lane, threadgroup NonceStats *values) {
     uint groups_per_batch = (params[12] + 127) / 128;
     uint index = (group % groups_per_batch) * 128 + lane;
     NonceStats result = empty_stats();
@@ -287,13 +285,35 @@ kernel void measure_nonce_groups(device NonceStats *output [[buffer(0)]],
         uint job[11], digest[8];
         for (uint i = 0; i < 11; ++i) job[i] = params[i];
         result.nonce_index = (group / groups_per_batch) * params[12] + index;
-        digest_nonce(job, params[11] + result.nonce_index, digest);
+        if (Reuse) {
+            uint prepared[8];
+            for (uint i = 0; i < 8; ++i) prepared[i] = params[21 + i];
+            digest_nonce(job, params[11] + result.nonce_index, digest, nullptr, prepared);
+        } else {
+            digest_nonce(job, params[11] + result.nonce_index, digest);
+        }
         for (uint i = 0; i < 8; ++i) result.hash[i] = swap_bytes(digest[i]);
         result.hits = (result.hash[7] >> 12) == 0 ? 1 : 0;
     }
     values[lane] = result;
     reduce_stats(values, lane);
     if (lane == 0) output[group] = values[0];
+}
+
+kernel void measure_nonce_groups(device NonceStats *output [[buffer(0)]],
+                                 constant uint *params [[buffer(1)]],
+                                 uint group [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup NonceStats values[128];
+    measure_groups<false>(output, params, group, lane, values);
+}
+
+kernel void measure_nonce_groups_reuse(device NonceStats *output [[buffer(0)]],
+                                 constant uint *params [[buffer(1)]],
+                                 uint group [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_threadgroup]]) {
+    threadgroup NonceStats values[128];
+    measure_groups<true>(output, params, group, lane, values);
 }
 
 kernel void measure_nonce_batches(device NonceStats *output [[buffer(0)]],

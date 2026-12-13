@@ -431,6 +431,7 @@ def main():
     parser.add_argument("--log", type=Path, help="write sampled low hashes and template coverage to a new JSONL file")
     parser.add_argument("--log-bits", type=int, help="leading zero bits required for a logged hash")
     parser.add_argument("--report-seconds", type=int, help="seconds between progress summaries")
+    parser.add_argument("--reuse-rounds", action="store_true", help="reuse the three rounds before the nonce in Metal")
     parser.add_argument("--round61", action="store_true", help="use experimental round-61 rejection in the plain Metal scan")
     parser.add_argument("--adaptive", action="store_true", help="probe four header fields after a new low for the current tip")
     timestamp_modes = parser.add_mutually_exclusive_group()
@@ -465,7 +466,7 @@ def main():
     if args.version_probe_nonces is not None and args.digit_search != "version-pass":
         parser.error("--version-probe-nonces requires --version-first-pass")
     timestamp_test = args.timestamp_compare or args.timestamp_window_compare
-    if args.round61 and (args.digit_search or args.adaptive or timestamp_test):
+    if args.round61 and (args.digit_search or args.adaptive or timestamp_test or args.reuse_rounds):
         parser.error("--round61 is for the plain live scan; ranked modes require full hash statistics")
     if args.digit_timestamps is not None and (args.digit_search != "fast" or args.digit_timestamps < 1):
         parser.error("--digit-timestamps requires --digit-search-fast and a positive count")
@@ -493,8 +494,9 @@ def main():
         payout_script = bytes.fromhex(address["scriptPubKey"])
         print(f"Payout: {args.payout_address}", flush=True)
         with ExitStack() as stack:
-            metal = stack.enter_context(open_metal_worker(262144, round61=args.round61))
-            print(f"GPU: {metal.device}" + (" | round-61 scan" if args.round61 else ""), flush=True)
+            metal = stack.enter_context(open_metal_worker(262144, round61=args.round61, reuse=args.reuse_rounds))
+            variant = " | round-61 scan" if args.round61 else " | reuse first three rounds" if args.reuse_rounds else ""
+            print(f"GPU: {metal.device}{variant}", flush=True)
             record = None
             if args.log:
                 log = stack.enter_context(args.log.open("x", encoding="utf-8", buffering=1))

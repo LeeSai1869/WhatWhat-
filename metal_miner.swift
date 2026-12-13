@@ -48,14 +48,14 @@ func serve() throws {
     var batchBuffer: MTLBuffer?
     while let line = readLine() {
         let request = try JSONDecoder().decode(Request.self, from: Data(line.utf8))
-        guard request.params.count == (request.batches == nil ? scanWords : (stitched ? 40 : 21)), request.params[12] > 0 else { throw ScanError.invalidInput }
+        guard request.params.count == scanWords, request.params[12] > 0 else { throw ScanError.invalidInput }
         let count = Int(request.params[12])
         if let batches = request.batches {
             guard !stitched, (1...5).contains(batches), count <= 1_000_000,
                   UInt64(request.params[11]) + UInt64(count * batches) <= 1 << 32
             else { throw ScanError.invalidInput }
             if measurement == nil {
-                guard let groupFunction = library.makeFunction(name: "measure_nonce_groups"),
+                guard let groupFunction = library.makeFunction(name: reuse ? "measure_nonce_groups_reuse" : "measure_nonce_groups"),
                       let batchFunction = library.makeFunction(name: "measure_nonce_batches")
                 else { throw ScanError.allocation }
                 measurement = (try device.makeComputePipelineState(function: groupFunction),
