@@ -76,21 +76,25 @@ class SearchDeadline(Exception):
 
 
 def run_version_pass(call, metal, payout_script, seconds, record, *,
-                     first_nonces=DEFAULT_FIRST_NONCES, branch_search=False, prefix_2000=False, repeat_2000=False):
+                     first_nonces=DEFAULT_FIRST_NONCES, branch_search=False, prefix_2000=False, repeat_2000=False,
+                     hybrid=False):
     started = monotonic()
     deadline = started + seconds if seconds else float('inf')
     if not FIRST_BATCHES <= first_nonces <= DEFAULT_FIRST_NONCES or first_nonces % FIRST_BATCHES:
         raise ValueError("First-pass nonces must be a multiple of 5 between 5 and 5,000,000")
     first_batch_size = first_nonces // FIRST_BATCHES
     attempts = accepted = first_passes = finished = 0
-    strategy = ('prefix-2000' if prefix_2000 else
+    pair_totals = {'pairs': 0, 'selected_hit_batches': 0, 'control_hit_batches': 0,
+                   'selected_lower': 0, 'control_lower': 0}
+    strategy = ('hybrid' if hybrid else 'prefix-2000' if prefix_2000 else
                 'ranked-branches' if branch_search else 'version-pass')
     metal.verify_measurement()
     try:
         while monotonic() < deadline:
             template = read_template(call)
             parent = template['previousblockhash']
-            header, body, target = prepare_template(template, payout_script, extra_nonce=randbits(32))
+            extra_nonce = randbits(32)
+            header, body, target = prepare_template(template, payout_script, extra_nonce=extra_nonce)
             check = tip_guard(call, parent)
             protected = int(template.get('vbrequired', 0))
             versions = version_combinations([header.version & 0xffffffff], VERSION_MASK & ~protected)
@@ -139,18 +143,22 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
                 return results
 
             completed = {}
+            low_batches = {}
 
             def full_sweep(version, start=0):
                 nonlocal finished
                 if version in completed:
                     return completed[version]
                 hits = 0
+                low_batches[version] = 0
                 minimum = 1 << 256
                 while start < UINT32:
                     size = min(BATCH_SIZE, UINT32 - start)
                     batches = min(FIRST_BATCHES, (UINT32 - start) // size)
                     results = measure(version, start, size, batches)
                     hits += sum(row[2] for row in results)
+                    if hybrid:
+                        low_batches[version] += sum(row[0] < (1 << 221) for row in results)
                     minimum = min(minimum, *(row[0] for row in results))
                     start += size * batches
                 finished += 1
@@ -167,6 +175,54 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
                 print(f'Digit {depth} | selected {", ".join(prefixes)}', flush=True)
 
             try:
+                if hybrid:
+                    representatives = {}
+                    for version in sorted(versions):
+                        if version >> 28 == 2:
+                            representatives.setdefault(version >> 24, version)
+                    choices = list(representatives.values())
+                    if len(choices) < 2:
+                        raise ValueError('Hybrid requires two eligible second digits under prefix 2')
+                    control_choices = choices[:2]
+                    minimums = {}
+                    for version in choices:
+                        minimums[version] = min(measure(version, 0, first_batch_size, FIRST_BATCHES))[0]
+                    selected = min(choices, key=lambda version: (minimums[version], version))
+                    control = next(version for version in control_choices if version != selected)
+                    first_passes += 1
+                    record('hybrid_selection', parent=parent, nonces_per_version=first_nonces,
+                           selected=f'{selected:08x}', control=f'{control:08x}',
+                           probe_minima={f'{version:08x}': f'{value:064x}'
+                                         for version, value in minimums.items()})
+                    print(f'Hybrid | selected {selected:08x} | control {control:08x}', flush=True)
+                    pair = 0
+                    while monotonic() < deadline:
+                        check(0, force=True)
+                        extra_nonce = (extra_nonce + 1) % UINT32
+                        updated = dict(template, curtime=max(int(time()), template['curtime'],
+                                                            template.get('mintime', 0)))
+                        header, body, target = prepare_template(
+                            updated, payout_script, extra_nonce=extra_nonce)
+                        completed.clear()
+                        pair += 1
+                        order = (selected, control) if pair % 2 else (control, selected)
+                        for version in order:
+                            full_sweep(version)
+                        selected_minimum = completed[selected][1]
+                        control_minimum = completed[control][1]
+                        pair_totals['pairs'] += 1
+                        pair_totals['selected_hit_batches'] += low_batches[selected]
+                        pair_totals['control_hit_batches'] += low_batches[control]
+                        pair_totals['selected_lower'] += selected_minimum < control_minimum
+                        pair_totals['control_lower'] += control_minimum < selected_minimum
+                        record('hybrid_pair', parent=parent, pair=pair,
+                               merkle_root=header.root[::-1].hex(), timestamp=header.timestamp,
+                               nonces_per_version=UINT32, selected=f'{selected:08x}',
+                               control=f'{control:08x}', selected_best_ratio=selected_minimum / target,
+                               control_best_ratio=control_minimum / target,
+                               selected_hit_batches=low_batches[selected],
+                               control_hit_batches=low_batches[control])
+                    return
                 if prefix_2000:
                     minimum_time = template['mintime']
                     median_time_past = minimum_time - 1
@@ -232,4 +288,4 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
     finally:
         record('summary', mode=strategy.replace('-', '_'), distinct_hashes=attempts, accepted_blocks=accepted,
                completed_first_passes=first_passes, completed_finalists=finished,
-               elapsed_seconds=monotonic() - started)
+               elapsed_seconds=monotonic() - started, **(pair_totals if hybrid else {}))
