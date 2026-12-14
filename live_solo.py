@@ -14,6 +14,7 @@ from time import monotonic, time
 
 from adaptive_search import FIELDS, PairHistory, candidates, hash_candidate, search
 from filter_regtest import read_template
+from live_digits import VERSION_MASK
 from merkle_cache import MerklePathCache
 from metal_engine import open_metal_worker
 from miner import UINT32, double_sha
@@ -123,11 +124,12 @@ def explore(template, base, alternates, anchor_nonce, anchor_hash, check, deadli
                               "nonce": nonce, "phases": phases}
 
 
-def mine(call, scan, metal, payout_script, seconds, record=None, log_bits=35, report_seconds=300, adaptive=False):
+def mine(call, scan, metal, payout_script, seconds, record=None, log_bits=35, report_seconds=300, adaptive=False,
+         fixed_version=None):
     if record:
         metal = LoggedScan(metal, record, (1 << (256 - log_bits)) - 1)
         record("start", log_zero_bits=log_bits, seconds=seconds,
-               report_seconds=report_seconds, adaptive=adaptive)
+               report_seconds=report_seconds, adaptive=adaptive, fixed_version=fixed_version)
     start = monotonic()
     deadline = start + seconds
     report_start = start
@@ -180,6 +182,13 @@ def mine(call, scan, metal, payout_script, seconds, record=None, log_bits=35, re
                                             extra_nonce=extra_nonce)
                 extra_nonce = (extra_nonce + 1) % UINT32
                 refresh = monotonic() + 30
+                if fixed_version is not None:
+                    header, body, target = prepared
+                    allowed = VERSION_MASK & ~int(template.get("vbrequired", 0))
+                    if (fixed_version ^ header.version) & ~allowed:
+                        raise ValueError("Fixed version is incompatible with the node template")
+                    prepared = replace(header, version=fixed_version), body, target
+                    refresh = deadline
                 print(f"Mining height {template['height']} on {parent}", flush=True)
                 nonce = 0
                 template_start = attempts - adaptive_attempts
@@ -251,7 +260,8 @@ def mine(call, scan, metal, payout_script, seconds, record=None, log_bits=35, re
                 finally:
                     if record:
                         record("coverage", prefix=header.prefix().hex(),
-                               attempted_from_nonce=0, distinct_hashes=attempts - adaptive_attempts - template_start)
+                               attempted_from_nonce=0, distinct_hashes=attempts - adaptive_attempts - template_start,
+                               full_sweep=nonce == UINT32)
                     report(monotonic())
     finally:
         connection.close()
@@ -460,7 +470,14 @@ def main():
                         help="matched timestamps per round for --digit-search-fast (default: 2)")
     parser.add_argument("--version-probe-nonces", type=int, metavar="COUNT",
                         help="first-pass nonces per version (default: 5,000,000)")
+    parser.add_argument("--fixed-version", type=lambda value: int(value, 16), metavar="HEX",
+                        help="fully sweep one version before refreshing the root and timestamp")
     args = parser.parse_args()
+    if args.fixed_version is not None:
+        if not 0 <= args.fixed_version < UINT32:
+            parser.error("--fixed-version must fit in 32 bits")
+        if args.digit_search or args.adaptive or args.timestamp_compare or args.timestamp_window_compare:
+            parser.error("--fixed-version requires the plain live scan")
     if args.repeat_2000 and args.digit_search != "version-2000":
         parser.error("--repeat-2000 requires --version-sweep-2000")
     if args.version_probe_nonces is not None and args.digit_search != "version-pass":
@@ -528,7 +545,8 @@ def main():
                                    log_bits, args.report_seconds or 300, window=args.timestamp_window_compare)
             else:
                 mine(call, None, metal, payout_script, args.seconds, record, log_bits,
-                     args.report_seconds or (300 if record else 5), adaptive=args.adaptive)
+                     args.report_seconds or (300 if record else 5), adaptive=args.adaptive,
+                     fixed_version=args.fixed_version)
     except KeyboardInterrupt:
         parser.exit(130, "Stopped by user\n")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
