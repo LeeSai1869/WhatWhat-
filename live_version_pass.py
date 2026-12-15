@@ -1,7 +1,7 @@
 """Rank every eligible full version, then finish nonce ranges in ranked order."""
 from dataclasses import replace
 from itertools import chain
-from secrets import randbits
+from secrets import SystemRandom, randbits
 from struct import pack
 from time import monotonic, time
 
@@ -41,12 +41,15 @@ def next_group(queues, used):
     return group
 
 
-def sweep_branches(versions, sweep, report):
+def sweep_branches(versions, sweep, report, finish_group=None):
     """Rank representatives and exhaust selected descendants before siblings."""
     quotas = {2: 12, 3: 3}
 
     def visit(depth, candidates):
         if depth == 5:
+            if finish_group is not None:
+                finish_group(candidates)
+                return
             for version in candidates:
                 sweep(version)
             return
@@ -77,7 +80,7 @@ class SearchDeadline(Exception):
 
 def run_version_pass(call, metal, payout_script, seconds, record, *,
                      first_nonces=DEFAULT_FIRST_NONCES, branch_search=False, prefix_2000=False, repeat_2000=False,
-                     hybrid=False):
+                     hybrid=False, rotate_tips=False):
     started = monotonic()
     deadline = started + seconds if seconds else float('inf')
     if not FIRST_BATCHES <= first_nonces <= DEFAULT_FIRST_NONCES or first_nonces % FIRST_BATCHES:
@@ -86,13 +89,31 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
     attempts = accepted = first_passes = finished = 0
     pair_totals = {'pairs': 0, 'selected_hit_batches': 0, 'control_hit_batches': 0,
                    'selected_lower': 0, 'control_lower': 0}
-    strategy = ('hybrid' if hybrid else 'prefix-2000' if prefix_2000 else
+    strategy = ('tip-rotation' if rotate_tips else 'hybrid' if hybrid else 'prefix-2000' if prefix_2000 else
                 'ranked-branches' if branch_search else 'version-pass')
+    assignments = {}
+    rotation = []
+    random = SystemRandom()
     metal.verify_measurement()
     try:
         while monotonic() < deadline:
+            job_started = monotonic()
             template = read_template(call)
             parent = template['previousblockhash']
+            policy = None
+            if rotate_tips:
+                if parent not in assignments:
+                    if not rotation:
+                        rotation = ['baseline', 'timestamp', 'timestamp-root']
+                        random.shuffle(rotation)
+                    assignments[parent] = rotation.pop()
+                policy = assignments[parent]
+                print(f"Tip {template['height']} | {policy}", flush=True)
+                record('rotation_tip', parent=parent, height=template['height'], policy=policy)
+            job_attempts, job_accepted, job_finished = attempts, accepted, finished
+            hit_batches = leaf_groups = 0
+            refresh_seconds = 0.0
+            outcome = 'interrupted'
             extra_nonce = randbits(32)
             header, body, target = prepare_template(template, payout_script, extra_nonce=extra_nonce)
             check = tip_guard(call, parent)
@@ -112,10 +133,9 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
                    strategy=strategy,
                    nonces_per_version=UINT32 if branch_search or prefix_2000 else first_nonces, diagnostic_zero_bits=20)
             scores = []
-            job_started = monotonic()
 
             def measure(version, start, size, batches):
-                nonlocal attempts, accepted
+                nonlocal attempts, accepted, hit_batches
                 if monotonic() >= deadline:
                     raise SearchDeadline
                 check(0)
@@ -123,6 +143,8 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
                 results = metal.measure(prefix, start, size, batches)
                 attempts += size * batches
                 score, nonce, _ = min(results)
+                if rotate_tips:
+                    hit_batches += sum(row[0] < (1 << 221) for row in results)
                 record('version_coverage', parent=parent, prefix=prefix.hex(),
                        version=f'{version:08x}', nonce_start=start,
                        nonce_stop_exclusive=start + size * batches,
@@ -167,6 +189,37 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
                        version=f'{version:08x}', nonces=UINT32)
                 print(f'Full nonce range complete | {version:08x}', flush=True)
                 return completed[version]
+
+            last_timestamp = header.timestamp
+
+            def finish_ranked_group(candidates):
+                nonlocal header, body, completed, last_timestamp, extra_nonce
+                nonlocal refresh_seconds, leaf_groups
+                leaf_groups += 1
+                if policy == 'baseline':
+                    for version in candidates:
+                        full_sweep(version)
+                    return
+                check(0, force=True)
+                refresh_started = monotonic()
+                timestamp = max(last_timestamp + 1, int(time()))
+                original = header, body, completed
+                if policy == 'timestamp-root':
+                    extra_nonce = (extra_nonce + 1) % UINT32
+                    header, body, _ = prepare_template(
+                        dict(template, curtime=timestamp), payout_script, extra_nonce=extra_nonce)
+                else:
+                    header = replace(header, timestamp=timestamp)
+                last_timestamp = timestamp
+                completed = {}
+                refresh_seconds += monotonic() - refresh_started
+                record('rotation_refresh', parent=parent, policy=policy, timestamp=timestamp,
+                       merkle_root=header.root[::-1].hex())
+                try:
+                    for version in candidates:
+                        full_sweep(version)
+                finally:
+                    header, body, completed = original
 
             def report_branches(depth, selected):
                 prefixes = [f'{prefix:0{depth}x}' for prefix in selected]
@@ -248,7 +301,9 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
                 if branch_search:
                     if not any(version >> 28 in (2, 3) for version in versions):
                         raise ValueError('Template has no eligible versions starting with 2 or 3')
-                    sweep_branches(versions, full_sweep, report_branches)
+                    sweep_branches(versions, full_sweep, report_branches,
+                                   finish_ranked_group if rotate_tips else None)
+                    outcome = 'complete'
                     record('version_branches_complete', parent=parent, timestamp=header.timestamp,
                            versions=len(completed))
                     continue
@@ -282,9 +337,18 @@ def run_version_pass(call, metal, payout_script, seconds, record, *,
                     for version in group:
                         full_sweep(version, start=first_nonces)
             except SearchDeadline:
+                outcome = 'deadline'
                 return
             except StaleJob:
+                outcome = 'accepted' if accepted > job_accepted else 'tip_changed'
                 record('version_restart', parent=parent)
+            finally:
+                if rotate_tips:
+                    record('rotation_result', parent=parent, policy=policy, outcome=outcome,
+                           distinct_hashes=attempts - job_attempts, accepted_blocks=accepted - job_accepted,
+                           full_sweeps=finished - job_finished, leaf_groups=leaf_groups,
+                           hit_batches_35=hit_batches, refresh_seconds=refresh_seconds,
+                           elapsed_seconds=monotonic() - job_started)
     finally:
         record('summary', mode=strategy.replace('-', '_'), distinct_hashes=attempts, accepted_blocks=accepted,
                completed_first_passes=first_passes, completed_finalists=finished,

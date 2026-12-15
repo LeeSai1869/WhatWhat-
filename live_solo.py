@@ -466,6 +466,8 @@ def main():
                              const="version-2000", help="fully sweep eligible versions starting with 2000")
     digit_modes.add_argument("--version-hybrid", dest="digit_search", action="store_const",
                              const="version-hybrid", help="compare a probed version with a control")
+    digit_modes.add_argument("--version-tip-rotation", dest="digit_search", action="store_const",
+                             const="version-rotation", help="rotate three ranked policies by chain tip")
     parser.add_argument("--repeat-2000", action="store_true",
                         help="repeat completed 2000 sweeps on fresh templates until the run ends")
     parser.add_argument("--digit-timestamps", type=int, metavar="COUNT",
@@ -523,17 +525,18 @@ def main():
                 def record(event, **fields):
                     print(json.dumps({"event": event, **fields}), file=log)
 
-            if args.digit_search in ("version-pass", "version-branches", "version-2000", "version-hybrid"):
+            if args.digit_search in ("version-pass", "version-branches", "version-2000", "version-hybrid", "version-rotation"):
                 from live_version_pass import DEFAULT_FIRST_NONCES, run_version_pass
 
                 first_nonces = (DEFAULT_FIRST_NONCES if args.version_probe_nonces is None
                                 else args.version_probe_nonces)
                 run_version_pass(call, metal, payout_script, args.seconds, record,
                                  first_nonces=first_nonces,
-                                 branch_search=args.digit_search == "version-branches",
+                                 branch_search=args.digit_search in ("version-branches", "version-rotation"),
                                  prefix_2000=args.digit_search == "version-2000",
                                  repeat_2000=args.repeat_2000,
-                                 hybrid=args.digit_search == "version-hybrid")
+                                 hybrid=args.digit_search == "version-hybrid",
+                                 rotate_tips=args.digit_search == "version-rotation")
             elif args.digit_search:
                 from live_digits import run_digits
 
